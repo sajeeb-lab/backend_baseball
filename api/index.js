@@ -623,7 +623,15 @@ app.post('/api/stripe-webhook', express.raw({ type: 'application/json' }), async
 
           if (paymentType === 'deposit') {
             const newAmountPaid = (existing.amount_paid || 0) + amountPaid;
-            const newBalance    = Math.max(0, (existing.total_fee || 0) - newAmountPaid);
+            // Balance after a deposit is ALWAYS the remainder: total_fee − deposit_amount.
+            // The deposit obligation is considered met once this step completes, no matter
+            // how it was cleared — full cash ($250), a partial coupon (pays $125), or a
+            // 100%-off coupon (pays $0). In every case the player now owes total minus the
+            // deposit. (The old `total − newAmountPaid` only worked without a coupon, where
+            // cash paid happened to equal the deposit; a coupon broke it.)
+            // amount_paid below still records the REAL dollars received, so revenue stays
+            // honest — only the "still owed" figure is corrected here.
+            const newBalance    = Math.max(0, (existing.total_fee || 0) - (existing.deposit_amount || 0));
             update.deposit_paid      = true;
             update.deposit_paid_date = today;
             update.amount_paid       = newAmountPaid;
