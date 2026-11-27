@@ -677,8 +677,9 @@ app.post('/api/stripe-webhook', express.raw({ type: 'application/json' }), async
               ? await Player.findById(updatedPmt.player_id).select('name email cell father_first father_email mother_first mother_email')
               : null;
             const coachRec   = updatedPmt?.coach_id
-              ? await Coach.findById(updatedPmt.coach_id).select('first_name last_name team_name email')
+              ? await Coach.findById(updatedPmt.coach_id).select('first_name last_name team_name email owner_id')
               : null;
+            const coachNotifyEmail = await resolveNotifyEmail(coachRec);
 
             const coachFullName = coachRec ? `${coachRec.first_name || ''} ${coachRec.last_name || ''}`.trim() : '';
             const teamName      = coachRec?.team_name || '';
@@ -699,12 +700,12 @@ app.post('/api/stripe-webhook', express.raw({ type: 'application/json' }), async
             };
 
             // (1) Coach notification — congratulations subject.
-            if (coachRec?.email) {
+            if (coachNotifyEmail) {
               try {
                 await sendPaymentNotificationEmail({
                   ...tablePayload,
                   subject:    'Congratulations! Another player has accepted your invitation and has registered for your team.',
-                  recipients: coachRec.email,
+                  recipients: coachNotifyEmail,
                 });
               } catch (e) { console.error('⚠️  Coach notification email error:', e.message); }
             }
@@ -808,7 +809,8 @@ app.post('/api/stripe-webhook', express.raw({ type: 'application/json' }), async
           //   1) Coach: short congrats subject (only if they have an email)
           //   2) Mark:  detailed subject with player + coach + team
           // Each send wrapped in its own try/catch so one failure never blocks the other.
-          const coachRec = await Coach.findById(confirmedReg.coach_id).select('first_name last_name team_name email').catch(() => null);
+          const coachRec = await Coach.findById(confirmedReg.coach_id).select('first_name last_name team_name email owner_id').catch(() => null);
+          const coachNotifyEmail = await resolveNotifyEmail(coachRec);
           const coachFullName = coachRec ? `${coachRec.first_name || ''} ${coachRec.last_name || ''}`.trim() : '';
           const teamName      = coachRec?.team_name || '';
           const playerName    = confirmedReg.player_name || '';
@@ -837,12 +839,12 @@ app.post('/api/stripe-webhook', express.raw({ type: 'application/json' }), async
           };
 
           // (1) Coach — short congrats subject
-          if (coachRec?.email) {
+          if (coachNotifyEmail) {
             try {
               await sendCoachTryoutNotificationEmail({
                 ...tryoutPayload,
                 subject:    'Congratulations! A new player has registered for your tryout.',
-                recipients: coachRec.email,
+                recipients: coachNotifyEmail,
               });
             } catch (e) { console.error('⚠️  Coach tryout email error (paid, coach):', e.message); }
           }
@@ -1101,8 +1103,13 @@ const coachSchema = new mongoose.Schema({
   otp_purpose:        { type: String,  default: null },
   reset_token:        { type: String,  default: null },
   reset_token_expiry: { type: Date,    default: null },
+  // MULTI-TEAM: null for a coach's main account. For an extra team created via
+  // "Add a Team", this points to the main account that owns it. Existing
+  // coaches are untouched (field is simply absent / null).
+  owner_id:           { type: mongoose.Schema.Types.ObjectId, ref: 'Coach', default: null },
 }, { timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' } });
 coachSchema.index({ active: 1 });
+coachSchema.index({ owner_id: 1 });
 
 const tryoutSchema = new mongoose.Schema({
   coach_id:          { type: mongoose.Schema.Types.ObjectId, ref: 'Coach', required: true },
@@ -1585,6 +1592,16 @@ async function upsertGHLCoach({ firstName, lastName, email, phone, teamName, sta
 
 const signToken = id => jwt.sign({ coachId: id }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
+// MULTI-TEAM: an extra team's record has a hidden internal email, so
+// notifications must go to the owning (main) account's real email instead.
+// For every existing coach (no owner_id) this returns coachRec.email unchanged.
+async function resolveNotifyEmail(coachRec) {
+  if (!coachRec) return '';
+  if (!coachRec.owner_id) return coachRec.email || '';
+  const owner = await Coach.findById(coachRec.owner_id).select('email').lean().catch(() => null);
+  return owner?.email || '';
+}
+
 function requireAuth(req, res, next) {
   const auth = req.headers.authorization;
   if (!auth?.startsWith('Bearer ')) return res.status(401).json({ message: 'No token provided' });
@@ -1753,6 +1770,9 @@ app.post('/api/coach/login', async (req, res) => {
 
     const coach = await Coach.findOne({ email: email.toLowerCase().trim() });
     if (!coach) return res.status(401).json({ message: 'Invalid email or password' });
+    // MULTI-TEAM: extra-team records can never be logged into directly
+    // (the coach reaches them via "Switch Team" from the main login).
+    if (coach.owner_id) return res.status(401).json({ message: 'Invalid email or password' });
     if (!(await bcrypt.compare(password, coach.password)))
       return res.status(401).json({ message: 'Invalid email or password' });
 
@@ -1774,6 +1794,8 @@ app.post('/api/coach/forgot-password', async (req, res) => {
 
     const coach = await Coach.findOne({ email: email.toLowerCase().trim() });
     if (!coach) return res.json({ message: 'If that email exists, a 6-digit code has been sent.' });
+    // MULTI-TEAM: extra-team records have no password of their own to reset.
+    if (coach.owner_id) return res.json({ message: 'If that email exists, a 6-digit code has been sent.' });
 
     const otp    = generateOTP();
     const expiry = new Date(Date.now() + 10 * 60 * 1000);
@@ -1806,7 +1828,7 @@ app.post('/api/coach/verify-otp-reset', async (req, res) => {
       return res.status(400).json({ message: 'Password must be at least 8 characters' });
 
     const coach = await Coach.findOne({ email: email.toLowerCase().trim() });
-    if (!coach || coach.otp_purpose !== 'reset' || coach.otp_code !== otp || new Date() > coach.otp_expiry)
+    if (!coach || coach.owner_id || coach.otp_purpose !== 'reset' || coach.otp_code !== otp || new Date() > coach.otp_expiry)
       return res.status(400).json({ message: 'OTP is invalid or has expired' });
 
     const hashed = await bcrypt.hash(password, 12);
@@ -1865,7 +1887,9 @@ app.put('/api/coach/update-profile', requireAuth, async (req, res) => {
     const coach = await Coach.findByIdAndUpdate(req.coachId, update, { new: true }).select('-password');
     if (!coach) return res.status(404).json({ message: 'Coach not found' });
 
-    await upsertGHLCoach({
+    // MULTI-TEAM: extra teams share the main account's public email, so pushing
+    // them to GHL would overwrite the coach's CRM contact. Main accounts unchanged.
+    if (!coach.owner_id) await upsertGHLCoach({
       firstName: coach.first_name,
       lastName:  coach.last_name,
       email:     coach.email_public,
@@ -1945,6 +1969,143 @@ app.delete('/api/coach/delete-image', requireAuth, async (req, res) => {
     res.json({ message: 'Image reference removed' });
   } catch (err) {
     res.status(500).json({ message: err.message || 'Delete failed' });
+  }
+});
+
+// ════════════════════════════════════════════════════════════════
+//  MULTI-TEAM (additive)
+//  A coach's extra team is simply another Coach record whose owner_id points
+//  to the coach's main account. Every existing feature (tryouts, roster,
+//  schedule, financials, Stripe, budgets, admin) works on it unchanged.
+//  Switching teams = issuing a normal coach token for the chosen record.
+// ════════════════════════════════════════════════════════════════
+
+const normalizeTeamName = s => String(s || '').replace(/[-\s/]+/g, '').toLowerCase();
+
+// Returns the main account id plus every record in this coach's "family"
+// (main account first, then extra teams oldest → newest).
+async function getTeamFamily(coachId) {
+  if (!mongoose.isValidObjectId(coachId)) return null;
+  const me = await Coach.findById(coachId).select('_id owner_id').lean();
+  if (!me) return null;
+  const rootId  = me.owner_id || me._id;
+  const members = await Coach.find({ $or: [{ _id: rootId }, { owner_id: rootId }] })
+    .select('_id owner_id team_name age_group state location active created_at')
+    .lean();
+  members.sort((a, b) => {
+    const aMain = String(a._id) === String(rootId) ? 0 : 1;
+    const bMain = String(b._id) === String(rootId) ? 0 : 1;
+    return aMain - bMain || new Date(a.created_at) - new Date(b.created_at);
+  });
+  return { rootId, members };
+}
+
+function normalizeTeamListItem(c, rootId) {
+  return {
+    _id:      c._id,
+    teamName: c.team_name || '',
+    ageGroup: c.age_group || '',
+    state:    c.state     || '',
+    location: c.location  || '',
+    isMain:   String(c._id) === String(rootId),
+    active:   c.active !== false,
+  };
+}
+
+// GET /api/coach/teams — all teams belonging to the logged-in coach
+app.get('/api/coach/teams', requireAuth, async (req, res) => {
+  try {
+    const family = await getTeamFamily(req.coachId);
+    if (!family) return res.status(404).json({ message: 'Coach not found' });
+    res.json({
+      currentId: req.coachId,
+      teams:     family.members.map(c => normalizeTeamListItem(c, family.rootId)),
+    });
+  } catch (err) {
+    console.error('list teams error:', err);
+    res.status(500).json({ message: 'Failed to load teams' });
+  }
+});
+
+// POST /api/coach/teams — create a new team for the logged-in coach
+// Body: { teamName, ageGroup, state, teamDetails }
+app.post('/api/coach/teams', requireAuth, async (req, res) => {
+  try {
+    const teamName    = String(req.body.teamName    || '').trim();
+    const ageGroup    = String(req.body.ageGroup    || '').trim();
+    const state       = String(req.body.state       || '').trim().toUpperCase();
+    const teamDetails = String(req.body.teamDetails || '').trim();
+    if (!teamName) return res.status(400).json({ message: 'Team name is required' });
+    if (!ageGroup) return res.status(400).json({ message: 'Age group is required' });
+    if (!state)    return res.status(400).json({ message: 'State is required' });
+
+    const family = await getTeamFamily(req.coachId);
+    if (!family) return res.status(404).json({ message: 'Coach not found' });
+    const root = await Coach.findById(family.rootId);
+    if (!root) return res.status(404).json({ message: 'Coach not found' });
+
+    // Public team pages and registration links are found by team name,
+    // so a new team must not reuse any existing team's name.
+    const wanted   = normalizeTeamName(teamName);
+    const allNames = await Coach.find({}).select('team_name').lean();
+    if (allNames.some(c => normalizeTeamName(c.team_name) === wanted)) {
+      return res.status(409).json({ message: 'A team with this name already exists. Please choose a different name.' });
+    }
+
+    const newId = new mongoose.Types.ObjectId();
+    const team  = await Coach.create({
+      _id:              newId,
+      owner_id:         root._id,
+      // Coach identity copied from the main account
+      first_name:       root.first_name,
+      last_name:        root.last_name,
+      phone:            root.phone        || '',
+      email_public:     root.email_public || '',
+      phone_public:     root.phone_public || '',
+      bio:              root.bio          || '',
+      image_url:        root.image_url    || '',
+      // Team details from the form
+      team_name:        teamName,
+      age_group:        ageGroup,
+      state,
+      team_details:     teamDetails,
+      register_enabled: true,
+      active:           root.active !== false,
+      // Hidden login: nobody signs in to this record directly.
+      // The coach reaches it only via "Switch Team" from their main login.
+      email:            `team-${newId}@linked-team.invalid`,
+      password:         await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 12),
+    });
+
+    console.log(`➕  New team created — teamId=${team._id} owner=${root._id} name="${teamName}"`);
+    res.status(201).json({
+      message: 'Team created',
+      team:    normalizeTeamListItem(team, family.rootId),
+      token:   signToken(team._id),
+    });
+  } catch (err) {
+    console.error('create team error:', err);
+    res.status(500).json({ message: err.message || 'Failed to create team' });
+  }
+});
+
+// POST /api/coach/teams/switch — Body: { teamId }
+// Returns a normal coach token for the chosen team, if it belongs to this coach.
+app.post('/api/coach/teams/switch', requireAuth, async (req, res) => {
+  try {
+    const { teamId } = req.body || {};
+    if (!teamId || !mongoose.isValidObjectId(teamId)) return res.status(400).json({ message: 'Invalid team' });
+    const family = await getTeamFamily(req.coachId);
+    if (!family) return res.status(404).json({ message: 'Coach not found' });
+    const target = family.members.find(c => String(c._id) === String(teamId));
+    if (!target) return res.status(403).json({ message: 'This team does not belong to your account' });
+    res.json({
+      token: signToken(target._id),
+      team:  normalizeTeamListItem(target, family.rootId),
+    });
+  } catch (err) {
+    console.error('switch team error:', err);
+    res.status(500).json({ message: 'Failed to switch team' });
   }
 });
 
@@ -2885,6 +3046,10 @@ app.post('/api/admin/login', (req, res) => {
 app.get('/api/admin/coaches', requireAdmin, async (req, res) => {
   try {
     const coaches = await Coach.find().select('-password').sort({ created_at: -1 });
+    // MULTI-TEAM: extra teams show the main account's real email instead of the hidden one
+    const ownerEmail = {};
+    coaches.forEach(c => { if (!c.owner_id) ownerEmail[String(c._id)] = c.email; });
+    const shownEmail = c => c.owner_id ? (ownerEmail[String(c.owner_id)] || '') : c.email;
     const regCounts = await TryoutRegistration.aggregate([
       { $group: { _id: '$coach_id', count: { $sum: 1 } } }
     ]);
@@ -2894,7 +3059,8 @@ app.get('/api/admin/coaches', requireAdmin, async (req, res) => {
       id:                c._id,
       firstName:         c.first_name,
       lastName:          c.last_name,
-      email:             c.email,
+      email:             shownEmail(c),
+      isExtraTeam:       !!c.owner_id,
       phone:             c.phone,
       teamName:          c.team_name,
       state:             c.state,
@@ -2914,6 +3080,9 @@ app.get('/api/admin/coaches/:id', requireAdmin, async (req, res) => {
   try {
     const c = await Coach.findById(req.params.id).select('-password');
     if (!c) return res.status(404).json({ message: 'Coach not found' });
+    // MULTI-TEAM: extra teams show the main account's real email instead of the hidden one
+    const owner = c.owner_id ? await Coach.findById(c.owner_id).select('email').lean() : null;
+    const shownEmail = c.owner_id ? (owner?.email || '') : c.email;
     const [tryouts, regs, roster, schedule] = await Promise.all([
       Tryout.find({ coach_id: c._id }),
       TryoutRegistration.find({ coach_id: c._id }).sort({ created_at: -1 }),
@@ -2923,7 +3092,7 @@ app.get('/api/admin/coaches/:id', requireAdmin, async (req, res) => {
     res.json({
       coach: {
         id: c._id, firstName: c.first_name, lastName: c.last_name,
-        email: c.email, phone: c.phone, teamName: c.team_name,
+        email: shownEmail, isExtraTeam: !!c.owner_id, phone: c.phone, teamName: c.team_name,
         state: c.state, location: c.location, ageGroup: c.age_group,
         image: c.image_url || '', bio: c.bio || '',
         emailPublic: c.email_public || '', phonePublic: c.phone_public || '',
@@ -2950,10 +3119,15 @@ app.put('/api/admin/coaches/:id/toggle-active', requireAdmin, async (req, res) =
 app.put('/api/admin/coaches/:id/edit', requireAdmin, async (req, res) => {
   try {
     const { firstName, lastName, email, phone, teamName, state, location, ageGroup } = req.body;
-    await Coach.findByIdAndUpdate(req.params.id, {
+    const update = {
       first_name: firstName, last_name: lastName, email,
       phone, team_name: teamName, state, location, age_group: ageGroup,
-    });
+    };
+    // MULTI-TEAM: an extra team keeps its hidden internal email (the admin page
+    // shows the main account's email for it, which must not be copied in).
+    const target = await Coach.findById(req.params.id).select('owner_id').lean();
+    if (target?.owner_id) delete update.email;
+    await Coach.findByIdAndUpdate(req.params.id, update);
     res.json({ message: 'Coach updated' });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -2977,8 +3151,52 @@ app.delete('/api/admin/coaches/:id', requireAdmin, async (req, res) => {
   try {
     const coach = await Coach.findById(req.params.id);
     if (!coach) return res.status(404).json({ message: 'Coach not found' });
+
+    // MULTI-TEAM: deleting a MAIN account that still has extra teams →
+    // promote the oldest extra team to be the new main account, carrying over
+    // the coach's login email and password, so he can still log in and reach
+    // his remaining teams. (Deleting an extra team, or a coach with no extra
+    // teams, works exactly as before.)
+    if (!coach.owner_id) {
+      const extras = await Coach.find({ owner_id: coach._id }).sort({ created_at: 1 });
+      if (extras.length) {
+        const heir       = extras[0];
+        const loginEmail = coach.email;
+        const tempEmail  = `deleted-${coach._id}@linked-team.invalid`;
+
+        // Step 1: free up the login email (main record still exists, so nothing is lost if a later step fails)
+        await Coach.findByIdAndUpdate(coach._id, { email: tempEmail });
+        try {
+          // Step 2: the heir becomes the main account with the same email + password
+          await Coach.findByIdAndUpdate(heir._id, {
+            email:       loginEmail,
+            password:    coach.password,
+            owner_id:    null,
+            otp_code:    null, otp_expiry: null, otp_purpose: null,
+          });
+        } catch (promoteErr) {
+          await Coach.findByIdAndUpdate(coach._id, { email: loginEmail }).catch(() => {});
+          throw promoteErr;
+        }
+        // Step 3: the other extra teams now belong to the new main account
+        await Coach.updateMany(
+          { owner_id: coach._id, _id: { $ne: heir._id } },
+          { owner_id: heir._id }
+        );
+        // Step 4: delete the old main record (its team data is kept, as before)
+        await Coach.findByIdAndDelete(coach._id);
+
+        console.log(`🔁  Main account ${coach._id} deleted — team ${heir._id} promoted to main (${extras.length - 1} other team(s) re-linked)`);
+        return res.json({
+          message:  'Team deleted',
+          promoted: { id: heir._id, teamName: heir.team_name || '' },
+        });
+      }
+    }
+
     await Coach.findByIdAndDelete(req.params.id);
-    res.json({ message: 'Coach deleted' });
+    // MULTI-TEAM: deleting an extra team says "Team deleted"; a coach with a single team keeps the original message.
+    res.json({ message: coach.owner_id ? 'Team deleted' : 'Coach deleted' });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -3258,7 +3476,8 @@ app.post('/api/teams/:id/tryout-registrations', async (req, res) => {
     // Two sends, same body, different subjects:
     //   1) Coach: short congrats subject (only if they have an email)
     //   2) Mark:  detailed subject with player + coach + team
-    const coachRec = await Coach.findById(req.params.id).select('first_name last_name team_name email').catch(() => null);
+    const coachRec = await Coach.findById(req.params.id).select('first_name last_name team_name email owner_id').catch(() => null);
+    const coachNotifyEmail = await resolveNotifyEmail(coachRec);
     const coachFullName = coachRec ? `${coachRec.first_name || ''} ${coachRec.last_name || ''}`.trim() : '';
     const teamName = coachRec?.team_name || '';
 
@@ -3276,12 +3495,12 @@ app.post('/api/teams/:id/tryout-registrations', async (req, res) => {
     };
 
     // (1) Coach — short congrats subject
-    if (coachRec?.email) {
+    if (coachNotifyEmail) {
       try {
         await sendCoachTryoutNotificationEmail({
           ...tryoutPayload,
           subject:    'Congratulations! A new player has registered for your tryout.',
-          recipients: coachRec.email,
+          recipients: coachNotifyEmail,
         });
       } catch (e) { console.error('⚠️  Coach tryout email error (free, coach):', e.message); }
     }
