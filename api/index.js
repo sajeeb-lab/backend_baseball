@@ -1314,6 +1314,17 @@ const Player             = mongoose.model('Player',             playerSchema);
 const Schedule           = mongoose.model('Schedule',           scheduleSchema);
 const TeamFinancials     = mongoose.model('TeamFinancials',     teamFinancialsSchema);
 const PlayerPayment      = mongoose.model('PlayerPayment',      playerPaymentSchema);
+
+// Coach's private notes on a player's account (Team Financials → player profile).
+// Separate collection, so existing payment records are never touched.
+const playerNoteSchema = new mongoose.Schema({
+  coach_id:          { type: mongoose.Schema.Types.ObjectId, ref: 'Coach',         required: true },
+  player_payment_id: { type: mongoose.Schema.Types.ObjectId, ref: 'PlayerPayment', required: true },
+  player_id:         { type: mongoose.Schema.Types.ObjectId, ref: 'Player',        default: null },
+  text:              { type: String, required: true },
+}, { timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' } });
+playerNoteSchema.index({ coach_id: 1, player_payment_id: 1, created_at: -1 });
+const PlayerNote         = mongoose.model('PlayerNote',         playerNoteSchema);
 const Budget             = mongoose.model('Budget',             budgetSchema);
 const PendingRegistration= mongoose.model('PendingRegistration', pendingRegistrationSchema);
 const CoachPayout        = mongoose.model('CoachPayout',        coachPayoutSchema);
@@ -2863,6 +2874,53 @@ app.post('/api/checkout', async (req, res) => {
 });
 
 // ── PLAYER PAYMENTS ROUTES ────────────────────────────────────
+
+// ── PLAYER NOTES (private to the coach / team) ─────────────────
+const normalizeNote = n => ({ _id: n._id, text: n.text, createdAt: n.created_at });
+
+// GET /api/coach/player-notes/:paymentId — notes for one player, newest first
+app.get('/api/coach/player-notes/:paymentId', requireAuth, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.paymentId)) return res.status(400).json({ message: 'Invalid player' });
+    const pmt = await PlayerPayment.findOne({ _id: req.params.paymentId, coach_id: req.coachId }).select('_id').lean();
+    if (!pmt) return res.status(404).json({ message: 'Player not found' });
+    const notes = await PlayerNote.find({ coach_id: req.coachId, player_payment_id: pmt._id }).sort({ created_at: -1 }).lean();
+    res.json({ notes: notes.map(normalizeNote) });
+  } catch (err) {
+    console.error('get player notes error:', err);
+    res.status(500).json({ message: 'Failed to load notes' });
+  }
+});
+
+// POST /api/coach/player-notes/:paymentId — Body: { text }
+app.post('/api/coach/player-notes/:paymentId', requireAuth, async (req, res) => {
+  try {
+    const text = String(req.body?.text || '').trim();
+    if (!text)              return res.status(400).json({ message: 'Note cannot be empty' });
+    if (text.length > 2000) return res.status(400).json({ message: 'Note is too long (2000 characters max)' });
+    if (!mongoose.isValidObjectId(req.params.paymentId)) return res.status(400).json({ message: 'Invalid player' });
+    const pmt = await PlayerPayment.findOne({ _id: req.params.paymentId, coach_id: req.coachId }).select('_id player_id').lean();
+    if (!pmt) return res.status(404).json({ message: 'Player not found' });
+    const note = await PlayerNote.create({ coach_id: req.coachId, player_payment_id: pmt._id, player_id: pmt.player_id || null, text });
+    res.status(201).json({ note: normalizeNote(note) });
+  } catch (err) {
+    console.error('create player note error:', err);
+    res.status(500).json({ message: 'Failed to save note' });
+  }
+});
+
+// DELETE /api/coach/player-notes/:paymentId/:noteId
+app.delete('/api/coach/player-notes/:paymentId/:noteId', requireAuth, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.noteId)) return res.status(400).json({ message: 'Invalid note' });
+    const del = await PlayerNote.findOneAndDelete({ _id: req.params.noteId, coach_id: req.coachId, player_payment_id: req.params.paymentId });
+    if (!del) return res.status(404).json({ message: 'Note not found' });
+    res.json({ message: 'Note deleted' });
+  } catch (err) {
+    console.error('delete player note error:', err);
+    res.status(500).json({ message: 'Failed to delete note' });
+  }
+});
 
 app.get('/api/coach/player-payments', requireAuth, async (req, res) => {
   try {
