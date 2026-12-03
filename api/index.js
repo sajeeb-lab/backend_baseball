@@ -1380,7 +1380,10 @@ const invoiceSchema = new mongoose.Schema({
   invoice_name:      { type: String, default: '' },             // name shown in GHL's invoice list = the player's name
   number:            { type: String, required: true },          // e.g. INV-DW-001
   description:       { type: String, default: 'Ambassadors Baseball Team Registration Due Payment' },
-  amount:            { type: Number, required: true },          // dollars
+  amount:            { type: Number, required: true },          // dollars (total of the invoice)
+  // Monthly instalments (deposit + monthly teams): one GHL invoice with a payment plan.
+  // Empty for a single-payment invoice. Each entry: { amount, due_date: "December 10, 2026" }
+  payment_schedule:  { type: [{ _id: false, amount: Number, due_date: String }], default: [] },
   issue_date:        { type: String, default: '' },             // "November 18, 2026"
   due_date:          { type: String, default: '' },
   note:              { type: String, default: '' },             // shown in the invoice's Terms & Notes
@@ -2707,6 +2710,21 @@ app.get('/api/teams/:id/installment-preview', async (req, res) => {
     if (!financials || !financials.monthly_payments) {
       return res.json({ enabled: false });
     }
+    // Deposit ON → no monthly subscription. The family pays the deposit; the rest comes as one
+    // GHL invoice split into monthly instalments (first due 7 days after registering).
+    if (financials.deposit_enabled) {
+      const fee = financials.player_fee || 0;
+      const balance = Math.max(0, fee - (financials.deposit_amount || 0));
+      const plan = buildInstalmentPlan(balance, financials.payment_deadline);
+      return res.json({
+        enabled: false,
+        depositInstalments: {
+          depositAmount: financials.deposit_amount || 0, balance, totalFee: fee,
+          instalments: plan.map(it => ({ amount: it.amount, dueDate: it.due_date })),
+          paymentDeadline: financials.payment_deadline || '',
+        },
+      });
+    }
 
     const fee        = financials.player_fee     || 0;
     const deposit    = financials.deposit_amount || 0;
@@ -2776,6 +2794,10 @@ app.post('/api/checkout', async (req, res) => {
       // ── DYNAMIC installment: calculate months remaining for this player ──
       if (!financials.monthly_payments) {
         return res.status(400).json({ message: 'Monthly payments are not enabled for this team.' });
+      }
+      // Deposit ON → no monthly subscription (the rest is invoiced in monthly instalments via GHL)
+      if (financials.deposit_enabled) {
+        return res.status(400).json({ message: 'For this team, pay the deposit — the remaining balance will be sent as an invoice you can pay in monthly instalments.' });
       }
 
       const productId = financials.stripe_product_installment;
@@ -4261,7 +4283,7 @@ app.get('/api/coach/fin/payouts', requireAuth, async (req, res) => {
 // ════════════════════════════════════════════════════════════════
 
 // ── Invoice helpers ──
-const { formatGhlNumber, invoiceLabel, DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, round2, isMonthly, newLinkCode, nextNumber, amountError, normalizeInvoice } = (() => {
+const { MONTHLY_INVOICE_ITEM, buildInstalmentPlan, instalmentDueFor, formatGhlNumber, invoiceLabel, DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, round2, isMonthly, newLinkCode, nextNumber, amountError, normalizeInvoice } = (() => {
   /**
    * Invoice helpers shared by the invoice routes, the GHL invoicing service and the GHL webhook.
    */
@@ -4312,6 +4334,46 @@ const { formatGhlNumber, invoiceLabel, DEFAULT_INVOICE_ITEM, billingRecipient, o
 
   /** Default line-item name on invoices (same wording as the invoices made by hand in GHL). */
   const DEFAULT_INVOICE_ITEM = 'Ambassadors Baseball Team Registration Due Payment';
+  const MONTHLY_INVOICE_ITEM = 'Ambassadors Baseball Team Registration Due Payment - Monthly';
+
+  const DAY_MS = 864e5;
+  const usLabel = d => d.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' });
+
+  /**
+   * Monthly instalments for deposit + monthly teams.
+   * First instalment 7 days after registering, then every 30 days, as many as fit on or
+   * before the payment deadline. The balance is split evenly; extra cents go on the first.
+   * Returns [{ amount, due_date }] — one entry (due in 7 days) when there's no time for more.
+   */
+  function buildInstalmentPlan(balance, deadlineStr, from = new Date()) {
+    const totalCents = Math.round((Number(balance) || 0) * 100);
+    if (totalCents <= 0) return [];
+    const first = new Date(from.getTime() + 7 * DAY_MS);
+    const deadline = deadlineStr ? new Date(deadlineStr) : null;
+    const dates = [first];
+    if (deadline && !isNaN(deadline)) {
+      const lastOk = new Date(deadline); lastOk.setHours(23, 59, 59, 999);   // due on the deadline day still counts
+      while (dates.length < 24) {
+        const next = new Date(dates[dates.length - 1].getTime() + 30 * DAY_MS);
+        if (next > lastOk) break;
+        dates.push(next);
+      }
+    }
+    const n = dates.length;
+    const base = Math.floor(totalCents / n);
+    const extra = totalCents - base * n;
+    return dates.map((d, i) => ({ amount: (base + (i === 0 ? extra : 0)) / 100, due_date: usLabel(d) }));
+  }
+
+  /** Due date of the instalment that a payment brings the invoice up to (for on time / late). */
+  function instalmentDueFor(schedule, alreadyPaid) {
+    let sum = 0;
+    for (const it of schedule || []) {
+      sum = round2(sum + (Number(it.amount) || 0));
+      if (sum > round2(alreadyPaid) + 0.009) return it.due_date;   // first instalment not yet covered before this payment
+    }
+    return schedule && schedule.length ? schedule[schedule.length - 1].due_date : '';
+  }
 
   /** GHL invoice number as GHL shows it: 48 → "INV-000048"; "INV-000048" stays as is. */
   function formatGhlNumber(value, prefix) {
@@ -4343,6 +4405,7 @@ const { formatGhlNumber, invoiceLabel, DEFAULT_INVOICE_ITEM, billingRecipient, o
       invoiceName:  inv.invoice_name || inv.player_name || '',
       description:  inv.description,
       amount:       inv.amount,
+      paymentSchedule: (inv.payment_schedule || []).map(it => ({ amount: it.amount, dueDate: it.due_date })),
       issueDate:    inv.issue_date,
       dueDate:      inv.due_date,
       note:         inv.note,
@@ -4365,7 +4428,7 @@ const { formatGhlNumber, invoiceLabel, DEFAULT_INVOICE_ITEM, billingRecipient, o
       createdAt:    inv.created_at,
     };
   }
-  return { formatGhlNumber, invoiceLabel, DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, round2, isMonthly, newLinkCode, nextNumber, amountError, normalizeInvoice };
+  return { MONTHLY_INVOICE_ITEM, buildInstalmentPlan, instalmentDueFor, formatGhlNumber, invoiceLabel, DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, round2, isMonthly, newLinkCode, nextNumber, amountError, normalizeInvoice };
 })();
 
 // ── GHL invoice API ──
@@ -4494,7 +4557,23 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
   }
 
   /** Create a GHL invoice (status draft). Returns the GHL invoice object. */
-  async function createGHLInvoice({ contactId, contactName, email, phone, address, coachContact, teamName, invoiceName, description, playerName, amount, issueDate, dueDate, note }) {
+  /**
+   * GHL payment plan ("Payment 1 of 3 … Due …") for an invoice.
+   * ⚠ GHL documents this field only loosely — confirm the exact shape against an invoice made
+   *   by hand in GHL with a payment plan (GET /invoices/{id}) and adjust here only.
+   */
+  function ghlPaymentSchedule(schedule) {
+    return {
+      type: 'fixed',
+      schedules: schedule.map((it, i) => ({
+        name: `Payment ${i + 1} of ${schedule.length}`,
+        value: Math.round(Number(it.amount) * 100) / 100,
+        dueDate: ymd(it.due_date),
+      })),
+    };
+  }
+
+  async function createGHLInvoice({ contactId, contactName, email, phone, address, coachContact, teamName, invoiceName, description, playerName, amount, issueDate, dueDate, note, schedule }) {
     const contactDetails = { id: contactId, name: contactName || email, email };
     const e164 = toE164(phone);
     if (e164) contactDetails.phoneNo = e164;   // invalid / missing numbers are left off (GHL rejects non-E.164)
@@ -4518,6 +4597,11 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
     };
     const due = ymd(dueDate);
     if (due) body.dueDate = due < body.issueDate ? body.issueDate : due;   // GHL rejects a due date before the issue date
+    // Monthly instalments → GHL payment plan; the invoice is due with the last instalment
+    if (Array.isArray(schedule) && schedule.length > 1) {
+      body.paymentSchedule = ghlPaymentSchedule(schedule);
+      body.dueDate = ymd(schedule[schedule.length - 1].due_date) || body.dueDate;
+    }
     // Terms & Notes: the coach's note (if any) above the standard payment terms
     const safeNote = String(note || '').trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     body.termsNotes = (safeNote ? `<p>${safeNote.replace(/\n/g, '<br>')}</p>` : '') + termsNotesFor(coachContact);
@@ -4612,7 +4696,11 @@ const { applyPaymentToAccount, notifyCoachInvoicePaid, cancelMonthlyPlan } = (()
     const amountPaid = round2((pp.amount_paid || 0) + paid);
     const balance = Math.max(0, round2((pp.total_fee || 0) - amountPaid));
     const status = balance === 0 ? 'Paid' : 'Partial';
-    const dueDate = inv.due_date || pp.payment_deadline || '';
+    // Instalment invoice: on time / late is measured against the instalment this payment covers
+    const alreadyPaid = round2(inv.ghl_amount_recorded || 0);   // recorded before this payment (inv is the pre-payment copy)
+    const dueDate = (inv.payment_schedule && inv.payment_schedule.length > 1)
+      ? instalmentDueFor(inv.payment_schedule, alreadyPaid)
+      : (inv.due_date || pp.payment_deadline || '');
     const late = overdueInfo(dueDate, paidAt);
 
     const record = {
@@ -4718,7 +4806,13 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
           addressLine1: player.address, city: player.city || '', state: player.state || '', postalCode: player.zip || '', countryCode: 'US',
         } : null;
         const contactId = await upsertGHLBillingContact({ ...c, email: inv.send_to, address });
-        const amount = Math.min(round2(inv.amount), round2(pp.balance));   // never bill more than is owed
+        let amount = Math.min(round2(inv.amount), round2(pp.balance));   // never bill more than is owed
+        // A payment plan must add up to the invoice total; if the balance dropped since, re-split it
+        let schedule = (inv.payment_schedule || []).map(it => ({ amount: it.amount, due_date: it.due_date }));
+        if (schedule.length > 1 && Math.abs(schedule.reduce((t, it) => t + it.amount, 0) - amount) > 0.009) {
+          const tf = await TeamFinancials.findOne({ coach_id: inv.coach_id }).lean();
+          schedule = buildInstalmentPlan(amount, tf?.payment_deadline || pp.payment_deadline);
+        }
         // Contact shown in Terms & Notes = this team's coach (public details first, like the team page)
         const coachContact = {
           phone: coach?.phone_public || coach?.phone || '',
@@ -4728,7 +4822,7 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
           contactId, email: inv.send_to, phone: c.phone, address, coachContact,
           contactName: `${c.firstName || ''} ${c.lastName || ''}`.trim() || inv.send_to,
           teamName: coach?.team_name || '', invoiceName: inv.invoice_name || inv.player_name, description: inv.description,
-          playerName: inv.player_name, amount, issueDate: inv.issue_date, dueDate: inv.due_date, note: inv.note,
+          playerName: inv.player_name, amount, issueDate: inv.issue_date, dueDate: inv.due_date, note: inv.note, schedule,
         });
         inv.ghl_invoice_id = ghl._id;
         inv.ghl_invoice_number = formatGhlNumber(ghl.invoiceNumber, ghl.invoiceNumberPrefix);
@@ -4740,6 +4834,7 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
         await Invoice.updateOne({ _id: inv._id }, { $set: {
           ghl_invoice_id: inv.ghl_invoice_id, ghl_invoice_number: inv.ghl_invoice_number, invoice_name: inv.invoice_name, ghl_contact_id: contactId,
           ghl_status: inv.ghl_status, amount, provider: 'ghl',
+          payment_schedule: schedule.length > 1 ? schedule : [], ...(schedule.length > 1 ? { due_date: schedule[schedule.length - 1].due_date } : {}),
         } });
         console.log(`🧾  [GHL] Invoice created in GHL — ${inv.number} → ghl=${inv.ghl_invoice_id} (#${inv.ghl_invoice_number}) $${amount}`);
       }
@@ -4780,13 +4875,23 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
       const player = pp.player_id ? await Player.findById(pp.player_id).lean() : null;
       const to = billingRecipient(player);
 
+      // Deposit + monthly team → the rest is split into monthly instalments on one GHL invoice
+      const tf = await TeamFinancials.findOne({ coach_id: pp.coach_id }).lean();
+      const plan = tf?.deposit_enabled && tf?.monthly_payments
+        ? buildInstalmentPlan(round2(pp.balance), tf.payment_deadline || pp.payment_deadline)
+        : [];
+      const monthly = plan.length > 1;
+
       let inv;
       try {
         inv = await Invoice.create({
           coach_id: pp.coach_id, player_payment_id: pp._id, player_name: pp.player_name, invoice_name: pp.player_name,
           number: await nextNumber(pp._id, pp.player_name),
-          description: DEFAULT_INVOICE_ITEM, amount: round2(pp.balance),
-          issue_date: todayLabel(), due_date: dueInDays(AUTO_INVOICE_DUE_DAYS),   // due 7 days after registering
+          description: monthly ? MONTHLY_INVOICE_ITEM : DEFAULT_INVOICE_ITEM, amount: round2(pp.balance),
+          issue_date: todayLabel(),
+          // Single payment: due 7 days after registering. Monthly: due with the last instalment.
+          due_date: monthly ? plan[plan.length - 1].due_date : dueInDays(AUTO_INVOICE_DUE_DAYS),
+          payment_schedule: monthly ? plan : [],
           send_to: to?.email || '', link_code: newLinkCode(),
           provider: 'ghl', auto_created: true,
           last_error: to ? '' : 'No father or mother email on the registration — add an email and press Send.',
@@ -4795,7 +4900,7 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
         if (e.code === 11000) return null;   // created by a parallel call
         throw e;
       }
-      console.log(`🧾  [GHL] Auto invoice ${inv.number} for "${pp.player_name}" — $${inv.amount}, to ${to ? `${to.who} ${to.email}` : 'nobody (no parent email)'}`);
+      console.log(`🧾  [GHL] Auto invoice ${inv.number} for "${pp.player_name}" — $${inv.amount}${monthly ? ` in ${plan.length} monthly instalments (${plan.map(p => `$${p.amount} ${p.due_date}`).join(', ')})` : ''}, to ${to ? `${to.who} ${to.email}` : 'nobody (no parent email)'}`);
       if (!to) return inv;
 
       try { await deliverViaGHL(inv); }
