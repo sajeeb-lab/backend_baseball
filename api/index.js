@@ -465,14 +465,10 @@ app.post('/api/stripe-webhook', express.raw({ type: 'application/json' }), async
     // playerPaymentId may be reassigned below after materializing a pending registration.
     let { playerPaymentId, pendingId, paymentType, coachId } = session.metadata || {};
 
-    // ── Invoice pay link → handled separately, never by the registration flow below ──
+    // Balance invoices are paid in GHL (GHL webhook), never through this Stripe flow.
+    // Guard so a stray 'invoice' session can never be treated as a registration payment.
     if (paymentType === 'invoice') {
-      try { await handleInvoiceCheckout(session); }
-      catch (err) {
-        // Ask Stripe to retry later (safe: the invoice can only be marked paid once)
-        console.error('❌  [INVOICE] webhook error — Stripe will retry:', err);
-        return res.status(500).send('Invoice processing failed — will retry');
-      }
+      console.log(`⏭️  [WEBHOOK] Ignoring checkout session ${session.id} with paymentType=invoice (invoices are paid in GHL)`);
       return res.json({ received: true });
     }
     const amountPaid = session.amount_total / 100; // cents → dollars
@@ -1374,47 +1370,41 @@ const PendingRegistration= mongoose.model('PendingRegistration', pendingRegistra
 const CoachPayout        = mongoose.model('CoachPayout',        coachPayoutSchema);
 
 // ── INVOICE ───────────────────────────────────────────────────────
-// A request for (part of) a family's remaining balance.
-// The family pays through one permanent link: /api/pay/:link_code.
-// Creating an invoice never changes what the family owes — only a confirmed
-// Stripe payment (webhook) reduces the PlayerPayment balance.
+// A request for (part of) a family's remaining balance, created and emailed by GHL.
+// Creating an invoice never changes what the family owes — only a payment confirmed
+// by GHL (custom webhook, re-checked with the GHL API) reduces the PlayerPayment balance.
 const invoiceSchema = new mongoose.Schema({
   coach_id:          { type: mongoose.Schema.Types.ObjectId, ref: 'Coach', required: true },
   player_payment_id: { type: mongoose.Schema.Types.ObjectId, ref: 'PlayerPayment', required: true },
   player_name:       { type: String, default: '' },
+  invoice_name:      { type: String, default: '' },             // name shown in GHL's invoice list = the player's name
   number:            { type: String, required: true },          // e.g. INV-DW-001
   description:       { type: String, default: 'Ambassadors Baseball Team Registration Due Payment' },
   amount:            { type: Number, required: true },          // dollars
   issue_date:        { type: String, default: '' },             // "November 18, 2026"
   due_date:          { type: String, default: '' },
-  note:              { type: String, default: '' },             // shown on the invoice email
+  note:              { type: String, default: '' },             // shown in the invoice's Terms & Notes
   send_to:           { type: String, default: '' },             // email address
-  link_code:         { type: String, required: true, unique: true },
+  link_code:         { type: String, required: true, unique: true },   // internal unique key
   // draft → sent → paid   (or cancelled)
   status:            { type: String, default: 'draft', enum: ['draft', 'sent', 'paid', 'cancelled'] },
   last_sent_at:      { type: Date, default: null },
   send_count:        { type: Number, default: 0 },
-  checkout_id:       { type: String, default: '' },             // Stripe Checkout Session currently open for this invoice
-  checkout_lock_until: { type: Date, default: null },           // short lock so two quick clicks can't create two payment pages
   paid_at:           { type: Date, default: null },
   paid_amount:       { type: Number, default: 0 },
-  stripe_session_id: { type: String, default: '' },
-  stripe_payment_intent: { type: String, default: '' },
-  receipt_url:       { type: String, default: '' },
-  payment_method:    { type: String, default: '' },             // Card, Bank (ACH)…
+  payment_method:    { type: String, default: '' },             // e.g. "GHL invoice"
   paid_overdue:      { type: Boolean, default: false },         // paid after its due date
   days_overdue:      { type: Number, default: 0 },
   balance_before:    { type: Number, default: 0 },
   balance_after:     { type: Number, default: 0 },
-  account_updated:   { type: Boolean, default: false },         // PlayerPayment balance already reduced for this payment
-  refunded_duplicates: { type: [String], default: [] },         // payment intents refunded as duplicates
+  account_updated:   { type: Boolean, default: false },         // fully paid and applied to the PlayerPayment
   // ── Delivery ──
-  provider:          { type: String, default: 'stripe', enum: ['stripe', 'ghl'] },  // stripe = our pay link, ghl = GHL invoice
+  provider:          { type: String, default: 'ghl' },             // invoices are created and emailed by GHL
   auto_created:      { type: Boolean, default: false },         // created automatically after a deposit-only registration
   last_error:        { type: String, default: '' },             // last send problem, shown to the coach
   // ── GHL ──
   ghl_invoice_id:    { type: String, default: '' },
-  ghl_invoice_number:{ type: String, default: '' },
+  ghl_invoice_number:{ type: String, default: '' },             // GHL's own number, e.g. INV-000048 (shown to the coach)
   ghl_contact_id:    { type: String, default: '' },
   ghl_status:        { type: String, default: '' },             // draft / sent / partially_paid / paid / void
   ghl_amount_recorded: { type: Number, default: 0 },            // dollars from GHL already applied to the balance
@@ -4261,144 +4251,27 @@ app.get('/api/coach/fin/payouts', requireAuth, async (req, res) => {
 //  INVOICES — remaining-balance invoices + payment history (additive)
 //
 //  • Coach portal: create / edit / send / cancel / delete invoices for a player's balance.
-//  • GHL configured (GHL_API_KEY + GHL_LOCATION_ID + GHL_USER_ID): invoices are created and
-//    emailed by GHL. After a deposit-only registration (no monthly plan) one is created and
-//    sent automatically to the father (mother if no father email).
+//  • Invoices are created and emailed by GHL (needs GHL_API_KEY + GHL_LOCATION_ID + GHL_USER_ID).
+//    After a deposit-only registration (no monthly plan) one is created and sent automatically
+//    to the father (mother if no father email), due 7 days later.
 //  • A GHL workflow ("Invoice → Paid" → Custom Webhook) posts to /api/ghl/invoice-webhook;
 //    the amount is re-read from the GHL API and applied to the PlayerPayment once.
-//  • Without GHL: our own email + Stripe pay link /api/pay/:code (webhook paymentType=invoice).
 //  • Every confirmed payment adds a line to PlayerPayment.payment_history
 //    (date, amount, method, due date, on time / days late, balance before/after, receipt).
 // ════════════════════════════════════════════════════════════════
 
-// ── Invoice email templates ──
-const { sendInvoiceEmail, sendInvoiceReceiptEmail } = (() => {
-  /**
-   * Invoice emails
-   *  - sendInvoiceEmail        — "You have a balance due" with a Pay now button (one permanent link)
-   *  - sendInvoiceReceiptEmail — "Payment received" after the invoice is paid
-   */
-
-  const money = n => '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-
-  function shell(title, inner) {
-    return `
-    <div style="background:#f3f5f9;padding:24px 12px;font-family:Arial,Helvetica,sans-serif">
-      <div style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e6ee;border-radius:12px;overflow:hidden">
-        <div style="background:#0b1628;padding:20px 24px">
-          <div style="color:#c9d4ff;font-size:12px;letter-spacing:.12em;text-transform:uppercase;font-weight:700">Ambassadors Baseball</div>
-          <div style="color:#ffffff;font-size:20px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;margin-top:4px">${title}</div>
-        </div>
-        <div style="padding:24px">${inner}</div>
-      </div>
-      <div style="max-width:560px;margin:12px auto 0;text-align:center;color:#8b95a6;font-size:12px">
-        Payments are processed securely by Stripe.
-      </div>
-    </div>`;
-  }
-
-  function row(label, value, strong) {
-    return `<tr><td style="padding:9px 12px;color:#5b6678;width:42%;border-bottom:1px solid #eef1f5">${label}</td>
-      <td style="padding:9px 12px;color:#0b1628;border-bottom:1px solid #eef1f5;${strong ? 'font-weight:700' : ''}">${value}</td></tr>`;
-  }
-
-  async function sendInvoiceEmail({ to, invoice, playerName, teamName, coachName, payUrl, balance }) {
-    if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
-      console.warn(`⚠️  EMAIL_USER / EMAIL_PASS not set — invoice email skipped. Pay link: ${payUrl}`);
-      return { skipped: true };
-    }
-    const amount = Math.min(Number(invoice.amount) || 0, Number(balance ?? invoice.amount) || 0);
-    const html = shell(`Invoice ${esc(invoice.number)}`, `
-      <p style="color:#0b1628;font-size:15px;margin:0 0 14px">Hello,</p>
-      <p style="color:#3b4658;font-size:14px;line-height:1.6;margin:0 0 18px">
-        ${esc(coachName || 'Your coach')} has sent you an invoice for <b>${esc(playerName)}</b>${teamName ? ` on <b>${esc(teamName)}</b>` : ''}.
-      </p>
-      <div style="background:#f8f9fc;border:1px solid #eef1f5;border-radius:10px;padding:16px 18px;margin-bottom:18px">
-        <div style="color:#5b6678;font-size:12px;letter-spacing:.1em;text-transform:uppercase;font-weight:700">Amount due</div>
-        <div style="color:#c8102e;font-size:30px;font-weight:700;margin-top:4px">${money(amount)}</div>
-        ${invoice.due_date ? `<div style="color:#5b6678;font-size:13px;margin-top:2px">Due ${esc(invoice.due_date)}</div>` : ''}
-      </div>
-      <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:18px">
-        ${row('Invoice', esc(invoice.number))}
-        ${row('Description', esc(invoice.description))}
-        ${row('Player', esc(playerName))}
-        ${invoice.issue_date ? row('Issued', esc(invoice.issue_date)) : ''}
-      </table>
-      ${invoice.note ? `<div style="border-left:3px solid #1d3fc6;padding:8px 12px;color:#3b4658;font-size:14px;line-height:1.55;margin-bottom:20px;white-space:pre-line">${esc(invoice.note)}</div>` : ''}
-      <div style="text-align:center;margin:24px 0 10px">
-        <a href="${esc(payUrl)}" style="display:inline-block;background:#c8102e;color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;letter-spacing:.06em;text-transform:uppercase;padding:14px 34px;border-radius:8px">Pay now</a>
-      </div>
-      <p style="color:#8b95a6;font-size:12px;text-align:center;margin:10px 0 0;line-height:1.5">
-        This link stays valid until the invoice is paid. If the button doesn't work, copy this link:<br>
-        <a href="${esc(payUrl)}" style="color:#1d3fc6;word-break:break-all">${esc(payUrl)}</a>
-      </p>`);
-
-    await createTransporter().sendMail({
-      from: `"Ambassadors Baseball" <${process.env.EMAIL_USER}>`,
-      to,
-      subject: `Invoice ${invoice.number} — ${money(amount)} due for ${playerName}`,
-      html,
-      text: `${coachName || 'Your coach'} has sent you an invoice for ${playerName}.\n\nInvoice: ${invoice.number}\nDescription: ${invoice.description}\nAmount due: ${money(amount)}${invoice.due_date ? `\nDue: ${invoice.due_date}` : ''}${invoice.note ? `\n\n${invoice.note}` : ''}\n\nPay here: ${payUrl}\n`,
-    });
-    console.log(`📧  Invoice email sent — ${invoice.number} to=${to}`);
-    return { sent: true };
-  }
-
-  async function sendInvoiceReceiptEmail({ to, invoice, playerName, teamName, amountPaid, balance, receiptUrl }) {
-    if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
-      console.warn('⚠️  EMAIL_USER / EMAIL_PASS not set — invoice receipt email skipped');
-      return;
-    }
-    if (!to) return;
-    const html = shell('Payment received', `
-      <p style="color:#3b4658;font-size:14px;line-height:1.6;margin:0 0 18px">
-        Thank you! We received your payment for <b>${esc(playerName)}</b>${teamName ? ` on <b>${esc(teamName)}</b>` : ''}.
-      </p>
-      <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:18px">
-        ${row('Invoice', esc(invoice.number))}
-        ${row('Description', esc(invoice.description))}
-        ${row('Amount paid', `<span style="color:#15803d">${money(amountPaid)}</span>`, true)}
-        ${row('Remaining balance', money(balance), true)}
-      </table>
-      ${receiptUrl ? `<p style="text-align:center;margin:18px 0 0"><a href="${esc(receiptUrl)}" style="color:#1d3fc6;font-weight:700">View your Stripe receipt</a></p>` : ''}`);
-
-    await createTransporter().sendMail({
-      from: `"Ambassadors Baseball" <${process.env.EMAIL_USER}>`,
-      to,
-      subject: `Payment received — ${invoice.number} (${money(amountPaid)})`,
-      html,
-      text: `Thank you! We received ${money(amountPaid)} for ${playerName} (invoice ${invoice.number}). Remaining balance: ${money(balance)}.${receiptUrl ? `\nReceipt: ${receiptUrl}` : ''}\n`,
-    });
-    console.log(`📧  Invoice receipt sent — ${invoice.number} to=${to}`);
-  }
-  return { sendInvoiceEmail, sendInvoiceReceiptEmail };
-})();
-
 // ── Invoice helpers ──
-const { DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, methodLabel, round2, isMonthly, newLinkCode, publicBaseUrl, payUrlFor, nextNumber, amountError, expireCheckout, normalizeInvoice } = (() => {
+const { formatGhlNumber, invoiceLabel, DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, round2, isMonthly, newLinkCode, nextNumber, amountError, normalizeInvoice } = (() => {
   /**
-   * Invoice helpers shared by the invoice routes and the Stripe webhook.
+   * Invoice helpers shared by the invoice routes, the GHL invoicing service and the GHL webhook.
    */
   const round2 = n => Math.round((Number(n) || 0) * 100) / 100;
 
   /** Families on monthly payments have a payment_plan (and a Stripe subscription). */
   const isMonthly = pp => Array.isArray(pp?.payment_plan) && pp.payment_plan.length > 0;
 
-  /** Long random code used in the public pay link (unguessable). */
+  /** Random internal key for each invoice (the database has a unique index on link_code). */
   const newLinkCode = () => crypto.randomBytes(18).toString('base64url');
-
-  /**
-   * Public base URL of this backend, used to build pay links.
-   * Set PUBLIC_BASE_URL in .env (e.g. https://team.ambassadorsbaseballus.com).
-   * Falls back to the host the request came in on (works through Cloudflare / ngrok tunnels).
-   */
-  function publicBaseUrl(req) {
-    if (process.env.PUBLIC_BASE_URL) return process.env.PUBLIC_BASE_URL.replace(/\/+$/, '');
-    const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-    return `${proto}://${req.headers['x-forwarded-host'] || req.get('host')}`;
-  }
-  const payUrlFor = (req, inv) => `${publicBaseUrl(req)}/api/pay/${inv.link_code}`;
 
   /** INV-<initials>-<001…> numbered per player account. */
   async function nextNumber(playerPaymentId, playerName) {
@@ -4425,17 +4298,6 @@ const { DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, methodLabel, round2
     return null;
   }
 
-  /** Close a Stripe checkout page so it can no longer be paid (ignores errors / already closed). */
-  async function expireCheckout(id) {
-    if (!id || !stripe) return;
-    try {
-      const s = await stripe.checkout.sessions.retrieve(id);
-      if (s.status === 'open') await stripe.checkout.sessions.expire(id);
-    } catch (err) {
-      console.warn(`⚠️  Could not expire checkout ${id}:`, err.message);
-    }
-  }
-
   /**
    * Was a payment made after its due date? Due dates are stored like "October 1, 2026".
    * Late = paid on a later calendar day than the due date.
@@ -4448,20 +4310,19 @@ const { DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, methodLabel, round2
     return { overdue: days > 0, days: Math.max(0, days) };
   }
 
-  /** Human label for how the family paid, from a Stripe charge. */
-  function methodLabel(charge) {
-    const t = charge?.payment_method_details?.type || '';
-    if (t === 'card') {
-      const c = charge.payment_method_details.card || {};
-      return c.brand ? `Card · ${c.brand[0].toUpperCase()}${c.brand.slice(1)} •••• ${c.last4 || ''}`.trim() : 'Card';
-    }
-    if (t === 'us_bank_account') return 'Bank (ACH)';
-    if (t === 'link') return 'Link';
-    return t ? t.replace(/_/g, ' ') : '';
-  }
-
   /** Default line-item name on invoices (same wording as the invoices made by hand in GHL). */
   const DEFAULT_INVOICE_ITEM = 'Ambassadors Baseball Team Registration Due Payment';
+
+  /** GHL invoice number as GHL shows it: 48 → "INV-000048"; "INV-000048" stays as is. */
+  function formatGhlNumber(value, prefix) {
+    const v = String(value ?? '').trim();
+    if (!v) return '';
+    if (/^\d+$/.test(v)) return `${prefix || 'INV-'}${v.padStart(6, '0')}`;
+    return v;
+  }
+
+  /** Number to show people: GHL's number once the invoice exists in GHL, otherwise our internal one. */
+  const invoiceLabel = inv => formatGhlNumber(inv?.ghl_invoice_number) || inv?.number || '';
 
   /** Who the invoice is emailed to: father's email, else mother's. */
   function billingRecipient(player) {
@@ -4473,12 +4334,13 @@ const { DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, methodLabel, round2
   }
 
   /** Shape returned to the coach portal. */
-  function normalizeInvoice(inv, req) {
+  function normalizeInvoice(inv) {
     return {
       _id:          inv._id,
       playerPaymentId: inv.player_payment_id,
       playerName:   inv.player_name,
-      number:       inv.number,
+      number:       inv.number,                         // internal (our own) number
+      invoiceName:  inv.invoice_name || inv.player_name || '',
       description:  inv.description,
       amount:       inv.amount,
       issueDate:    inv.issue_date,
@@ -4490,75 +4352,20 @@ const { DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, methodLabel, round2
       sendCount:    inv.send_count,
       paidAt:       inv.paid_at,
       paidAmount:   inv.paid_amount,
-      receiptUrl:   inv.receipt_url,
       paymentMethod: inv.payment_method || '',
       paidOverdue:  !!inv.paid_overdue,
       daysOverdue:  inv.days_overdue || 0,
       balanceBefore: inv.balance_before ?? null,
       balanceAfter: inv.balance_after ?? null,
-      provider:     inv.provider || 'stripe',
+      provider:     inv.provider || 'ghl',
       autoCreated:  !!inv.auto_created,
       lastError:    inv.last_error || '',
       ghlInvoiceId: inv.ghl_invoice_id || '',
-      ghlInvoiceNumber: inv.ghl_invoice_number || '',
-      payUrl:       req && inv.provider !== 'ghl' ? payUrlFor(req, inv) : '',
+      ghlInvoiceNumber: formatGhlNumber(inv.ghl_invoice_number),   // GHL's number — what the coach sees
       createdAt:    inv.created_at,
     };
   }
-  return { DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, methodLabel, round2, isMonthly, newLinkCode, publicBaseUrl, payUrlFor, nextNumber, amountError, expireCheckout, normalizeInvoice };
-})();
-
-// ── Pay-link pages ──
-const { payPage } = (() => {
-  /**
-   * Small self-contained HTML pages shown by the public pay link (/api/pay/:code)
-   * when the family should NOT be sent to Stripe (already paid, cancelled, …).
-   */
-
-  const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-  const money = n => '$' + (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const fmtDate = d => (d ? new Date(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '');
-
-  const STATES = {
-    paid:      { icon: '✓', color: '#15803d', bg: '#e6f6ec', title: 'This invoice has been paid',
-                 body: d => `${esc(d.number)} · ${money(d.paidAmount)}${d.paidAt ? ` · Paid on ${fmtDate(d.paidAt)}` : ''}<br>Thank you — there is nothing more to pay.` },
-    thanks:    { icon: '✓', color: '#15803d', bg: '#e6f6ec', title: 'Thank you for your payment',
-                 body: d => `Your payment for ${esc(d.number)} is being confirmed. You’ll receive a receipt by email shortly.` },
-    nothing:   { icon: '✓', color: '#15803d', bg: '#e6f6ec', title: 'Nothing left to pay',
-                 body: d => `${esc(d.playerName)}’s balance is already paid in full. No payment is needed for ${esc(d.number)}.` },
-    cancelled: { icon: '!', color: '#5b6678', bg: '#eef1f5', title: 'This invoice is no longer valid',
-                 body: d => `${esc(d.number)} was cancelled by your coach. Please contact them if you think this is a mistake.` },
-    busy:      { icon: '…', color: '#1d3fc6', bg: '#e8edfb', title: 'Preparing your payment',
-                 body: () => 'Your payment page is being prepared. Please refresh this page in a few seconds.' },
-    notfound:  { icon: '?', color: '#5b6678', bg: '#eef1f5', title: 'Invoice not found',
-                 body: () => 'This payment link isn’t valid. Please check the link in your email or contact your coach.' },
-    error:     { icon: '!', color: '#c8102e', bg: '#fde4e8', title: 'Something went wrong',
-                 body: d => esc(d.message || 'Please try again in a minute.') },
-  };
-
-  function payPage(state, data = {}) {
-    const s = STATES[state] || STATES.error;
-    return `<!doctype html>
-  <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>${esc(s.title)} – Ambassadors Baseball</title>
-  <style>
-    body{margin:0;background:#f3f5f9;font-family:'Noto Sans',system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;color:#0b1628;display:grid;place-items:center;min-height:100vh;padding:16px;box-sizing:border-box}
-    .card{width:100%;max-width:460px;background:#fff;border:1px solid #e2e6ee;border-radius:14px;overflow:hidden;box-shadow:0 4px 24px rgba(11,22,40,.08)}
-    .top{background:#0b1628;color:#c9d4ff;padding:14px 22px;font-size:12px;font-weight:700;letter-spacing:.12em;text-transform:uppercase}
-    .body{padding:28px 24px 30px;text-align:center}
-    .icon{width:56px;height:56px;border-radius:50%;display:grid;place-items:center;margin:0 auto 14px;font-size:26px;font-weight:700}
-    h1{font-size:21px;margin:0 0 10px;letter-spacing:.01em}
-    p{margin:0;color:#3b4658;font-size:14.5px;line-height:1.6}
-    a.btn{display:inline-block;margin-top:18px;color:#1d3fc6;font-weight:700;text-decoration:none}
-  </style></head>
-  <body><div class="card"><div class="top">Ambassadors Baseball</div><div class="body">
-    <div class="icon" style="background:${s.bg};color:${s.color}">${s.icon}</div>
-    <h1>${esc(s.title)}</h1>
-    <p>${s.body(data)}</p>
-    ${state === 'paid' && data.receiptUrl ? `<a class="btn" href="${esc(data.receiptUrl)}">View receipt</a>` : ''}
-  </div></div></body></html>`;
-  }
-  return { payPage };
+  return { formatGhlNumber, invoiceLabel, DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, round2, isMonthly, newLinkCode, nextNumber, amountError, normalizeInvoice };
 })();
 
 // ── GHL invoice API ──
@@ -4687,7 +4494,7 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
   }
 
   /** Create a GHL invoice (status draft). Returns the GHL invoice object. */
-  async function createGHLInvoice({ contactId, contactName, email, phone, address, coachContact, teamName, title, description, playerName, amount, issueDate, dueDate, note }) {
+  async function createGHLInvoice({ contactId, contactName, email, phone, address, coachContact, teamName, invoiceName, description, playerName, amount, issueDate, dueDate, note }) {
     const contactDetails = { id: contactId, name: contactName || email, email };
     const e164 = toE164(phone);
     if (e164) contactDetails.phoneNo = e164;   // invalid / missing numbers are left off (GHL rejects non-E.164)
@@ -4695,7 +4502,7 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
     const body = {
       altId: process.env.GHL_LOCATION_ID,
       altType: 'location',
-      name: `${title} — ${playerName}${teamName ? ` (${teamName})` : ''}`.slice(0, 120),   // internal name in GHL's invoice list
+      name: String(invoiceName || playerName || 'Invoice').slice(0, 120),   // "Invoice Name" column in GHL = the player's name
       title: 'INVOICE',
       businessDetails: await invoiceBusinessDetails(),
       currency: 'USD',
@@ -4760,13 +4567,11 @@ const { applyPaymentToAccount, notifyCoachInvoicePaid, cancelMonthlyPlan } = (()
   /**
    * Applies a confirmed invoice payment to the family's account.
    *
-   * Used by both payment routes:
-   *   - Stripe pay link  → webhooks/handlers/invoiceCheckout.js
-   *   - GHL invoice      → services/ghlInvoicing.service.js (GHL custom webhook)
+   * Used by the GHL "invoice paid" webhook (services/ghlInvoicing.service.js).
    *
    * In one update it raises amount_paid, lowers the balance, sets Paid/Partial and
    * adds a permanent line to payment_history (date, amount, method, due date,
-   * on time / days late, balance before/after, receipt). The invoice keeps the
+   * on time / days late, balance before/after). The invoice keeps the
    * same details. Callers make sure the same money is never applied twice.
    */
 
@@ -4792,13 +4597,11 @@ const { applyPaymentToAccount, notifyCoachInvoicePaid, cancelMonthlyPlan } = (()
    * @param {object} o.inv         Invoice document (plain or mongoose)
    * @param {number} o.paid        dollars received in this payment
    * @param {Date}   o.paidAt
-   * @param {string} o.method      e.g. "Card · Visa •••• 4242", "GHL invoice"
-   * @param {string} o.receiptUrl
+   * @param {string} o.method      e.g. "GHL invoice"
    * @param {string} o.payerEmail
-   * @param {object} o.refs        { stripe_session_id, stripe_payment_intent } (optional)
    * @returns {{ pp, balance, status, late }}  pp is null when the PlayerPayment is missing
    */
-  async function applyPaymentToAccount({ inv, paid, paidAt = new Date(), method = '', receiptUrl = '', payerEmail = '', refs = {} }) {
+  async function applyPaymentToAccount({ inv, paid, paidAt = new Date(), method = '', payerEmail = '' }) {
     const pp = await PlayerPayment.findById(inv.player_payment_id);
     if (!pp) {
       console.error(`❌  [INVOICE] PlayerPayment ${inv.player_payment_id} not found for ${inv.number} — payment recorded on the invoice only`);
@@ -4814,13 +4617,11 @@ const { applyPaymentToAccount, notifyCoachInvoicePaid, cancelMonthlyPlan } = (()
 
     const record = {
       paid_at: paidAt, amount: paid, type: 'invoice', status: 'Paid',
-      description: `${inv.number} · ${inv.description}`, method,
-      invoice_id: inv._id, invoice_number: inv.number,
+      description: `${invoiceLabel(inv)} · ${inv.description}`, method,
+      invoice_id: inv._id, invoice_number: invoiceLabel(inv),
       due_date: dueDate, overdue: late.overdue, days_overdue: late.days,
       total_fee: round2(pp.total_fee), balance_before: balanceBefore, balance_after: balance,
       paid_by_email: payerEmail || inv.send_to || '',
-      stripe_session_id: refs.stripe_session_id || '', stripe_payment_intent: refs.stripe_payment_intent || '',
-      receipt_url: receiptUrl,
     };
     const set = { amount_paid: amountPaid, balance, status, last_payment_at: paidAt, last_payment_amount: paid };
     if (balance === 0 && isMonthly(pp)) set.payment_plan = pp.payment_plan.map(it => ({ ...(it.toObject ? it.toObject() : it), paid: true }));
@@ -4831,7 +4632,6 @@ const { applyPaymentToAccount, notifyCoachInvoicePaid, cancelMonthlyPlan } = (()
       payment_method: method, paid_overdue: late.overdue, days_overdue: late.days,
       balance_before: balanceBefore, balance_after: balance,
     };
-    if (receiptUrl) invSet.receipt_url = receiptUrl;
     await Invoice.updateOne({ _id: inv._id }, { $set: invSet });
     Object.assign(inv, invSet);
 
@@ -4849,8 +4649,8 @@ const { applyPaymentToAccount, notifyCoachInvoicePaid, cancelMonthlyPlan } = (()
       const to = await resolveNotifyEmail(coach);   // extra teams → the main account's email
       if (!to) return;
       await sendPaymentNotificationEmail({
-        subject: `Invoice paid — ${inv.number} · ${inv.player_name}${late?.overdue ? ` (${late.days} days late)` : ''}`,
-        recipients: to, playerName: inv.player_name, paymentType: `Invoice ${inv.number}`,
+        subject: `Invoice paid — ${invoiceLabel(inv)} · ${inv.player_name}${late?.overdue ? ` (${late.days} days late)` : ''}`,
+        recipients: to, playerName: inv.player_name, paymentType: `Invoice ${invoiceLabel(inv)}`,
         amountPaid: paid, totalFee: pp?.total_fee ?? '', balance, status,
         playerEmail: inv.send_to, coachName: `${coach.first_name || ''} ${coach.last_name || ''}`.trim(), teamName: coach.team_name,
       });
@@ -4874,7 +4674,12 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
    *     never trusted for money) and applies only the amount not recorded yet.
    */
 
-  const todayLabel = () => new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
+  const todayLabel = () => new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' });
+
+  // Automatic invoice after registration is due this many days later (then it shows as Overdue)
+  const AUTO_INVOICE_DUE_DAYS = 7;
+  const dueInDays = days => new Date(Date.now() + days * 864e5)
+    .toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' });
 
   /** Name/phone to put on the GHL contact for the email we're sending to. */
   function contactFor(email, player) {
@@ -4922,17 +4727,18 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
         const ghl = await createGHLInvoice({
           contactId, email: inv.send_to, phone: c.phone, address, coachContact,
           contactName: `${c.firstName || ''} ${c.lastName || ''}`.trim() || inv.send_to,
-          teamName: coach?.team_name || '', title: inv.number, description: inv.description,
+          teamName: coach?.team_name || '', invoiceName: inv.invoice_name || inv.player_name, description: inv.description,
           playerName: inv.player_name, amount, issueDate: inv.issue_date, dueDate: inv.due_date, note: inv.note,
         });
         inv.ghl_invoice_id = ghl._id;
-        inv.ghl_invoice_number = String(ghl.invoiceNumber ?? '');
+        inv.ghl_invoice_number = formatGhlNumber(ghl.invoiceNumber, ghl.invoiceNumberPrefix);
+        if (!inv.invoice_name) inv.invoice_name = inv.player_name;
         inv.ghl_contact_id = contactId;
         inv.ghl_status = ghl.status || 'draft';
         inv.amount = amount;
         inv.provider = 'ghl';
         await Invoice.updateOne({ _id: inv._id }, { $set: {
-          ghl_invoice_id: inv.ghl_invoice_id, ghl_invoice_number: inv.ghl_invoice_number, ghl_contact_id: contactId,
+          ghl_invoice_id: inv.ghl_invoice_id, ghl_invoice_number: inv.ghl_invoice_number, invoice_name: inv.invoice_name, ghl_contact_id: contactId,
           ghl_status: inv.ghl_status, amount, provider: 'ghl',
         } });
         console.log(`🧾  [GHL] Invoice created in GHL — ${inv.number} → ghl=${inv.ghl_invoice_id} (#${inv.ghl_invoice_number}) $${amount}`);
@@ -4967,6 +4773,7 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
       if (!pp) return null;
       if (isMonthly(pp) || !pp.deposit_paid || round2(pp.balance) <= 0) return null;
 
+
       const existing = await Invoice.findOne({ player_payment_id: pp._id, auto_created: true });
       if (existing) { console.log(`↩️  [GHL] Auto invoice already exists for "${pp.player_name}" (${existing.number})`); return existing; }
 
@@ -4976,10 +4783,10 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
       let inv;
       try {
         inv = await Invoice.create({
-          coach_id: pp.coach_id, player_payment_id: pp._id, player_name: pp.player_name,
+          coach_id: pp.coach_id, player_payment_id: pp._id, player_name: pp.player_name, invoice_name: pp.player_name,
           number: await nextNumber(pp._id, pp.player_name),
           description: DEFAULT_INVOICE_ITEM, amount: round2(pp.balance),
-          issue_date: todayLabel(), due_date: pp.payment_deadline || '',
+          issue_date: todayLabel(), due_date: dueInDays(AUTO_INVOICE_DUE_DAYS),   // due 7 days after registering
           send_to: to?.email || '', link_code: newLinkCode(),
           provider: 'ghl', auto_created: true,
           last_error: to ? '' : 'No father or mother email on the registration — add an email and press Send.',
@@ -5025,7 +4832,7 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
     const refs = extractRefs(body);
     let inv = null;
     if (refs.id) inv = await Invoice.findOne({ ghl_invoice_id: refs.id });
-    if (!inv && refs.number) inv = await Invoice.findOne({ provider: 'ghl', $or: [{ ghl_invoice_number: refs.number }, { number: refs.number }] });
+    if (!inv && refs.number) inv = await Invoice.findOne({ provider: 'ghl', $or: [{ ghl_invoice_number: refs.number }, { ghl_invoice_number: formatGhlNumber(refs.number) }, { number: refs.number }] });
     if (!inv) {
       console.warn(`⚠️  [GHL] Invoice webhook didn't match any invoice — id="${refs.id}" number="${refs.number}" keys=${Object.keys(body || {}).join(',')}`);
       return { matched: false };
@@ -5083,159 +4890,19 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
   return { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook };
 })();
 
-// ── Stripe pay-link payment (checkout.session.completed, paymentType=invoice) ──
-const { handleInvoiceCheckout } = (() => {
-  /**
-   * checkout.session.completed for an invoice pay link (metadata.paymentType === 'invoice')
-   *
-   * 1. Only acts when Stripe confirms the money (payment_status === 'paid').
-   * 2. Marks the invoice paid exactly once (atomic update). A repeat of the same
-   *    event is ignored; a second, different payment for an already-paid invoice
-   *    is refunded automatically.
-   * 3. Updates the family's PlayerPayment (amount_paid / balance / status).
-   * 4. Monthly-plan payoff: after the record says Paid, cancels the Stripe
-   *    subscription so no more monthly charges run.
-   * 5. Saves a permanent payment record on the PlayerPayment (payment_history):
-   *    date, amount, method, invoice, due date, whether it was paid late and by how
-   *    many days, balance before/after, Stripe IDs and receipt link.
-   * 6. Emails a receipt to the family and a notification to the coach.
-   */
-
-  /** Receipt link + payment method from Stripe (never blocks recording the payment). */
-  async function chargeDetails(paymentIntent) {
-    if (!paymentIntent || !stripe) return { receiptUrl: '', method: '' };
-    try {
-      const pi = await stripe.paymentIntents.retrieve(paymentIntent, { expand: ['latest_charge'] });
-      const ch = typeof pi.latest_charge === 'object' ? pi.latest_charge : null;
-      return { receiptUrl: ch?.receipt_url || '', method: methodLabel(ch) };
-    } catch (err) {
-      console.warn('⚠️  [INVOICE] Could not fetch receipt / payment method:', err.message);
-      return { receiptUrl: '', method: '' };
-    }
-  }
-
-  async function handleInvoiceCheckout(session) {
-    const { invoiceId } = session.metadata || {};
-    const paymentIntent = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id || '';
-
-    if (session.payment_status !== 'paid') {
-      console.log(`⏳  [INVOICE] Session ${session.id} completed but payment_status=${session.payment_status} — waiting, no changes made`);
-      return;
-    }
-    const paid = round2((session.amount_total || 0) / 100);
-
-    // ── Mark paid exactly once ──
-    let inv = await Invoice.findOneAndUpdate(
-      { _id: invoiceId, status: { $ne: 'paid' } },
-      { $set: {
-        status: 'paid', paid_at: new Date(), paid_amount: paid,
-        stripe_session_id: session.id, stripe_payment_intent: paymentIntent, checkout_id: '', checkout_lock_until: null,
-      } },
-      { new: true },
-    );
-
-    if (!inv) {
-      const existing = await Invoice.findById(invoiceId);
-      if (!existing) {
-        console.error(`❌  [INVOICE] Invoice ${invoiceId} not found for paid session ${session.id} — manual reconciliation needed`);
-        return;
-      }
-      if (existing.stripe_session_id === session.id) {
-        if (existing.account_updated) {
-          console.log(`↩️  [INVOICE] Repeat webhook for ${existing.number} — already recorded, ignored`);
-          return;
-        }
-        // A previous attempt marked the invoice paid but stopped before updating the balance → finish it
-        console.log(`🔁  [INVOICE] Resuming ${existing.number} — balance not updated yet`);
-        inv = existing;
-      }
-    }
-
-    if (!inv) {
-      const existing = await Invoice.findById(invoiceId);
-      // A second, different payment for an invoice that is already paid → refund it
-      if (paymentIntent && stripe && !(existing.refunded_duplicates || []).includes(paymentIntent)) {
-        try {
-          await stripe.refunds.create({ payment_intent: paymentIntent, reason: 'duplicate' });
-          await Invoice.updateOne({ _id: existing._id }, { $push: { refunded_duplicates: paymentIntent } });
-          await PlayerPayment.updateOne({ _id: existing.player_payment_id }, { $push: { payment_history: {
-            paid_at: new Date(), amount: paid, type: 'invoice', status: 'Refunded',
-            description: `Duplicate payment for ${existing.number} — refunded automatically`,
-            invoice_id: existing._id, invoice_number: existing.number, due_date: existing.due_date,
-            paid_by_email: session.customer_details?.email || '', stripe_session_id: session.id, stripe_payment_intent: paymentIntent,
-          } } }).catch(e => console.error('⚠️  could not record refunded duplicate:', e.message));
-          console.warn(`💸  [INVOICE] Duplicate payment for ${existing.number} refunded automatically (payment_intent=${paymentIntent})`);
-          const coach = await Coach.findById(existing.coach_id).lean();
-          const coachTo = await resolveNotifyEmail(coach);
-          if (coachTo) {
-            await sendPaymentNotificationEmail({
-              subject: `Duplicate payment refunded — ${existing.number} (${existing.player_name})`,
-              recipients: coachTo, playerName: existing.player_name, paymentType: 'Duplicate invoice payment (refunded)',
-              amountPaid: paid, totalFee: '', balance: '', status: 'Refunded',
-              coachName: `${coach.first_name || ''} ${coach.last_name || ''}`.trim(), teamName: coach.team_name,
-            }).catch(e => console.error('⚠️  duplicate notice email failed:', e.message));
-          }
-        } catch (err) {
-          console.error(`❌  [INVOICE] Could not refund duplicate payment ${paymentIntent} for ${existing.number} — refund it in Stripe manually:`, err.message);
-        }
-      }
-      return;
-    }
-
-    // ── Update the family's account (claimed once, so a retry can never count it twice) ──
-    const { receiptUrl, method } = await chargeDetails(paymentIntent);
-    const claimed = await Invoice.findOneAndUpdate({ _id: inv._id, account_updated: { $ne: true } }, { $set: { account_updated: true } }, { new: true });
-    if (!claimed) { console.log(`↩️  [INVOICE] ${inv.number} balance already updated — skipping`); return; }
-    const paidAt = inv.paid_at || new Date();
-    let result;
-    try {
-      result = await applyPaymentToAccount({
-        inv, paid, paidAt, method, receiptUrl,
-        payerEmail: session.customer_details?.email || '',
-        refs: { stripe_session_id: session.id, stripe_payment_intent: paymentIntent },
-      });
-    } catch (err) {
-      // Release the claim so Stripe's retry can apply the payment
-      await Invoice.updateOne({ _id: inv._id }, { $set: { account_updated: false } }).catch(() => {});
-      throw err;
-    }
-    const { pp, balance, status, late } = result;
-    if (!pp && (receiptUrl || method)) await Invoice.updateOne({ _id: inv._id }, { $set: { receipt_url: receiptUrl, payment_method: method } });
-    inv.receipt_url = receiptUrl;
-
-    // ── Emails ──
-    const coach = await Coach.findById(inv.coach_id).lean();
-    try {
-      await sendInvoiceReceiptEmail({
-        to: inv.send_to || session.customer_details?.email || '',
-        invoice: inv, playerName: inv.player_name, teamName: coach?.team_name || '',
-        amountPaid: paid, balance, receiptUrl: inv.receipt_url,
-      });
-    } catch (e) { console.error('⚠️  [INVOICE] receipt email failed:', e.message); }
-    await notifyCoachInvoicePaid({ inv, paid, balance, status, pp, late });
-  }
-  return { handleInvoiceCheckout };
-})();
-
 // ── Invoice controllers ──
-const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, deleteInvoice, payInvoice } = (() => {
+const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, deleteInvoice } = (() => {
   /**
-   * Invoices — controllers
+   * Invoices — controllers (coach portal, requireAuth)
    *
-   * Coach (requireAuth): create, edit, send, cancel, delete and list balance invoices.
-   * Public:              GET /api/pay/:code — the one permanent pay link in the invoice email.
-   *
-   * Delivery:
-   *   - GHL configured (GHL_API_KEY + GHL_LOCATION_ID + GHL_USER_ID) → GHL creates and emails
-   *     the invoice; GHL's "Invoice paid" custom webhook updates the balance
-   *     (services/ghlInvoicing.service.js).
-   *   - Otherwise → our own email with the Stripe pay link (/api/pay/:code).
+   * Create, edit, send, cancel, delete and list remaining-balance invoices.
+   * Every invoice is created and emailed by GHL (needs GHL_API_KEY + GHL_LOCATION_ID +
+   * GHL_USER_ID). The family pays in GHL; GHL's "Invoice paid" custom webhook updates the
+   * balance and payment history (services/ghlInvoicing.service.js).
    *
    * Creating/sending an invoice never changes what the family owes; only a confirmed
    * payment reduces the balance.
    */
-
-  const useGHL = inv => inv.provider === 'ghl';
 
   const todayLabel = () => new Date().toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
   const isEmail = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || '').trim());
@@ -5246,27 +4913,13 @@ const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, 
     return inv;
   }
 
-  async function emailInvoice(req, inv, pp) {
-    const coach = await Coach.findById(inv.coach_id).lean();
-    const result = await sendInvoiceEmail({
-      to: inv.send_to,
-      invoice: inv,
-      playerName: inv.player_name,
-      teamName: coach?.team_name || '',
-      coachName: coach ? `Coach ${coach.first_name || ''} ${coach.last_name || ''}`.trim() : '',
-      payUrl: payUrlFor(req, inv),
-      balance: pp?.balance,
-    });
-    return !result?.skipped;
-  }
-
   // GET /api/coach/invoices?playerPaymentId=…
   const listInvoices = async (req, res) => {
     try {
       const filter = { coach_id: req.coachId };
       if (req.query.playerPaymentId) filter.player_payment_id = req.query.playerPaymentId;
       const list = await Invoice.find(filter).sort({ created_at: -1 }).lean();
-      res.json({ invoices: list.map(i => normalizeInvoice(i, req)) });
+      res.json({ invoices: list.map(i => normalizeInvoice(i)) });
     } catch (err) {
       console.error('list invoices error:', err);
       res.status(500).json({ message: 'Failed to load invoices' });
@@ -5290,6 +4943,7 @@ const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, 
         coach_id:          req.coachId,
         player_payment_id: pp._id,
         player_name:       pp.player_name,
+        invoice_name:      pp.player_name,
         number:            await nextNumber(pp._id, pp.player_name),
         description:       (description || '').trim() || DEFAULT_INVOICE_ITEM,
         amount:            round2(amount),
@@ -5297,38 +4951,32 @@ const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, 
         due_date:          dueDate || pp.payment_deadline || '',
         note:              (note || '').trim(),
         send_to:           (sendTo || '').trim().toLowerCase(),
-        link_code:         newLinkCode(),
-        provider:          ghlInvoicingConfigured() ? 'ghl' : 'stripe',
+        link_code:         newLinkCode(),   // internal unique key (kept for the existing database index)
+        provider:          'ghl',
       });
 
       let emailed = false;
-      if (send && useGHL(inv)) {
+      if (send) {
         try { await deliverViaGHL(inv); emailed = true; }
         catch (e) {
           console.log(`🧾  Invoice ${inv.number} saved as draft — GHL send failed`);
-          return res.status(201).json({ invoice: normalizeInvoice(inv, req), emailed: false, error: e.message });
-        }
-      } else if (send) {
-        emailed = await emailInvoice(req, inv, pp);
-        if (emailed) {
-          inv.status = 'sent'; inv.last_sent_at = new Date(); inv.send_count = 1;
-          await inv.save();
+          return res.status(201).json({ invoice: normalizeInvoice(inv), emailed: false, error: e.message });
         }
       }
-      console.log(`🧾  Invoice ${inv.number} created for "${pp.player_name}" — ${inv.amount} (${emailed ? 'sent' : 'draft'})`);
-      res.status(201).json({ invoice: normalizeInvoice(inv, req), emailed });
+      console.log(`🧾  Invoice ${inv.number} created for "${pp.player_name}" — ${inv.amount} (${emailed ? 'sent via GHL' : 'draft'})`);
+      res.status(201).json({ invoice: normalizeInvoice(inv), emailed });
     } catch (err) {
       console.error('create invoice error:', err);
       res.status(500).json({ message: err.message || 'Failed to create invoice' });
     }
   };
 
-  // PUT /api/coach/invoices/:id — edit before it is paid
+  // PUT /api/coach/invoices/:id — edit a draft (once sent through GHL it can't be changed)
   const updateInvoice = async (req, res) => {
     try {
       const inv = await ownInvoice(req, res); if (!inv) return;
       if (inv.status === 'paid' || inv.status === 'cancelled') return res.status(400).json({ message: `A ${inv.status} invoice can’t be edited.` });
-      if (useGHL(inv) && inv.ghl_invoice_id) return res.status(400).json({ message: 'This invoice was already sent through GHL. Cancel it and create a new one to change it.' });
+      if (inv.ghl_invoice_id) return res.status(400).json({ message: 'This invoice was already sent through GHL. Cancel it and create a new one to change it.' });
       const pp = await PlayerPayment.findById(inv.player_payment_id);
       const { description, amount, issueDate, dueDate, note, sendTo } = req.body;
       if (amount !== undefined) {
@@ -5344,68 +4992,53 @@ const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, 
       if (issueDate !== undefined) inv.issue_date = issueDate;
       if (dueDate !== undefined) inv.due_date = dueDate;
       if (note !== undefined) inv.note = String(note).trim();
-      // Any payment page made for the old details must not be payable any more
-      await expireCheckout(inv.checkout_id);
-      inv.checkout_id = '';
       await inv.save();
-      res.json({ invoice: normalizeInvoice(inv, req) });
+      res.json({ invoice: normalizeInvoice(inv) });
     } catch (err) {
       console.error('update invoice error:', err);
       res.status(500).json({ message: err.message || 'Failed to update invoice' });
     }
   };
 
-  // POST /api/coach/invoices/:id/send — send or resend the same permanent link
+  // POST /api/coach/invoices/:id/send — send (first time: create in GHL) or resend the same GHL invoice
   const sendInvoice = async (req, res) => {
     try {
       const inv = await ownInvoice(req, res); if (!inv) return;
       if (inv.status === 'paid' || inv.status === 'cancelled') return res.status(400).json({ message: `This invoice is ${inv.status}.` });
       if (req.body?.sendTo) {
         if (!isEmail(req.body.sendTo)) return res.status(400).json({ message: 'Enter a valid email address.' });
+        if (inv.ghl_invoice_id && req.body.sendTo.toLowerCase() !== inv.send_to) {
+          return res.status(400).json({ message: 'This invoice was already created in GHL for another email. Cancel it and create a new one.' });
+        }
         inv.send_to = String(req.body.sendTo).trim().toLowerCase();
       }
       if (!isEmail(inv.send_to)) return res.status(400).json({ message: 'Add an email address to send the invoice to.' });
       const pp = await PlayerPayment.findById(inv.player_payment_id);
       if (!pp || round2(pp.balance) <= 0) return res.status(400).json({ message: 'This player has no remaining balance.' });
 
-      if (useGHL(inv)) {
-        if (inv.ghl_invoice_id && req.body?.sendTo && req.body.sendTo.toLowerCase() !== inv.send_to) {
-          return res.status(400).json({ message: 'This invoice was already created in GHL for another email. Cancel it and create a new one.' });
-        }
-        await inv.save();
-        try { await deliverViaGHL(inv); }
-        catch (e) { return res.status(e.status || 502).json({ message: e.message }); }
-        return res.json({ invoice: normalizeInvoice(inv, req) });
-      }
-
-      const emailed = await emailInvoice(req, inv, pp);
-      if (!emailed) {
-        await inv.save();
-        return res.status(503).json({ message: 'Email isn’t configured on the server (EMAIL_USER / EMAIL_PASS). Copy the pay link instead.', payUrl: payUrlFor(req, inv) });
-      }
-      inv.status = 'sent'; inv.last_sent_at = new Date(); inv.send_count = (inv.send_count || 0) + 1;
       await inv.save();
-      res.json({ invoice: normalizeInvoice(inv, req) });
+      try { await deliverViaGHL(inv); }
+      catch (e) { return res.status(e.status || 502).json({ message: e.message }); }
+      res.json({ invoice: normalizeInvoice(inv) });
     } catch (err) {
       console.error('send invoice error:', err);
       res.status(500).json({ message: err.message || 'Failed to send invoice' });
     }
   };
 
-  // POST /api/coach/invoices/:id/cancel — link stops working
+  // POST /api/coach/invoices/:id/cancel — voided in GHL too, so its Pay button stops working
   const cancelInvoice = async (req, res) => {
     try {
       const inv = await ownInvoice(req, res); if (!inv) return;
       if (inv.status === 'paid') return res.status(400).json({ message: 'A paid invoice can’t be cancelled.' });
-      if (useGHL(inv) && inv.ghl_invoice_id && inv.ghl_status !== 'void') {
+      if (inv.ghl_invoice_id && inv.ghl_status !== 'void') {
         if (inv.ghl_amount_recorded > 0) return res.status(400).json({ message: 'Part of this invoice is already paid in GHL, so it can’t be cancelled here.' });
         try { await voidGHLInvoice(inv.ghl_invoice_id); inv.ghl_status = 'void'; }
         catch (e) { return res.status(502).json({ message: `Couldn’t void it in GHL: ${e.message}` }); }
       }
-      await expireCheckout(inv.checkout_id);
-      inv.status = 'cancelled'; inv.checkout_id = '';
+      inv.status = 'cancelled';
       await inv.save();
-      res.json({ invoice: normalizeInvoice(inv, req) });
+      res.json({ invoice: normalizeInvoice(inv) });
     } catch (err) {
       console.error('cancel invoice error:', err);
       res.status(500).json({ message: err.message || 'Failed to cancel invoice' });
@@ -5420,10 +5053,9 @@ const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, 
         return res.status(400).json({ message: 'Only draft or cancelled invoices can be deleted. Cancel it first.' });
       }
       // A draft that reached GHL (send failed afterwards) → void it there too
-      if (useGHL(inv) && inv.ghl_invoice_id && inv.ghl_status !== 'void') {
+      if (inv.ghl_invoice_id && inv.ghl_status !== 'void') {
         await voidGHLInvoice(inv.ghl_invoice_id).catch(e => console.warn(`⚠️  Could not void GHL invoice ${inv.ghl_invoice_id}:`, e.message));
       }
-      await expireCheckout(inv.checkout_id);
       await Invoice.deleteOne({ _id: inv._id });
       res.json({ message: 'Deleted' });
     } catch (err) {
@@ -5431,94 +5063,7 @@ const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, 
       res.status(500).json({ message: err.message || 'Failed to delete invoice' });
     }
   };
-
-  // ── Public pay link ──────────────────────────────────────────────
-  const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-  // GET /api/pay/:code   (?done=1 after Stripe success)
-  const payInvoice = async (req, res) => {
-    const page = (state, data = {}) => res.status(state === 'notfound' ? 404 : 200).type('html').send(payPage(state, data));
-    try {
-      let inv = await Invoice.findOne({ link_code: req.params.code });
-      if (!inv) return page('notfound');
-      const view = { number: inv.number, description: inv.description, playerName: inv.player_name, paidAt: inv.paid_at, paidAmount: inv.paid_amount, receiptUrl: inv.receipt_url };
-
-      // 1. Already paid / cancelled → never create a payment page
-      if (inv.status === 'paid') return page('paid', view);
-      if (inv.status === 'cancelled') return page('cancelled', view);
-      if (useGHL(inv)) return page('error', { ...view, message: 'Please pay this invoice with the “Pay” button in the invoice email you received.' });
-      if (req.query.done) return page('thanks', view);   // just paid; webhook may still be processing
-
-      // 2. Nothing left to pay (e.g. family paid another way)
-      const pp = await PlayerPayment.findById(inv.player_payment_id);
-      const balance = round2(pp?.balance);
-      if (!pp || balance <= 0) return page('nothing', view);
-      if (!stripe) return page('error', { ...view, message: 'Online payments are not available right now. Please contact your coach.' });
-
-      // Never charge more than what is still owed right now
-      const amountCents = Math.round(Math.min(round2(inv.amount), balance) * 100);
-
-      // 3. Reuse the payment page that is already open
-      const reuse = async () => {
-        if (!inv.checkout_id) return null;
-        try {
-          const s = await stripe.checkout.sessions.retrieve(inv.checkout_id);
-          if (s.status === 'open' && s.amount_total === amountCents) return s;
-          if (s.status === 'complete') return 'complete';
-          if (s.status === 'open') await stripe.checkout.sessions.expire(s.id);   // amount changed → close the old one
-        } catch (e) { console.warn('⚠️  checkout retrieve failed:', e.message); }
-        return null;
-      };
-      let open = await reuse();
-      if (open === 'complete') return page('thanks', view);
-      if (open) return res.redirect(303, open.url);
-
-      // 4. Create a new payment page — short lock so two quick clicks can't create two pages
-      const now = new Date();
-      const locked = await Invoice.findOneAndUpdate(
-        { _id: inv._id, $or: [{ checkout_lock_until: null }, { checkout_lock_until: { $lt: now } }] },
-        { $set: { checkout_lock_until: new Date(now.getTime() + 15000) } },
-        { new: true },
-      );
-      if (!locked) {
-        await sleep(1500);
-        inv = await Invoice.findById(inv._id);
-        open = await reuse();
-        if (open && open !== 'complete') return res.redirect(303, open.url);
-        return page('busy', view);
-      }
-
-      const base = publicBaseUrl(req);
-      const metadata = {
-        invoiceId: String(inv._id), playerPaymentId: String(pp._id), coachId: String(inv.coach_id),
-        paymentType: 'invoice', invoiceNumber: inv.number,
-      };
-      const session = await stripe.checkout.sessions.create({
-        mode: 'payment',
-        customer_email: isEmail(inv.send_to) ? inv.send_to : undefined,
-        line_items: [{
-          quantity: 1,
-          price_data: {
-            currency: 'usd',
-            unit_amount: amountCents,
-            product_data: { name: `${inv.number} · ${inv.description}`, description: `Player: ${inv.player_name}` },
-          },
-        }],
-        metadata,
-        payment_intent_data: { metadata, description: `${inv.number} — ${inv.player_name}` },
-        success_url: `${base}/api/pay/${inv.link_code}?done=1`,
-        cancel_url:  `${base}/api/pay/${inv.link_code}`,
-      });
-
-      await Invoice.updateOne({ _id: inv._id }, { $set: { checkout_id: session.id, checkout_lock_until: null } });
-      console.log(`🛒  Invoice checkout created — ${inv.number} session=${session.id} amount=${amountCents / 100}`);
-      return res.redirect(303, session.url);
-    } catch (err) {
-      console.error('pay invoice error:', err);
-      return page('error', { message: 'Something went wrong preparing your payment. Please try again in a minute.' });
-    }
-  };
-  return { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, deleteInvoice, payInvoice };
+  return { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, deleteInvoice };
 })();
 
 // ── GHL invoice webhook controller ──
@@ -5562,8 +5107,6 @@ app.put(   '/api/coach/invoices/:id',        requireAuth, updateInvoice);
 app.post(  '/api/coach/invoices/:id/send',   requireAuth, sendInvoice);
 app.post(  '/api/coach/invoices/:id/cancel', requireAuth, cancelInvoice);
 app.delete('/api/coach/invoices/:id',        requireAuth, deleteInvoice);
-// Public pay link (only used when GHL is not configured)
-app.get(   '/api/pay/:code', payInvoice);
 // GHL workflow "Invoice → Paid" → Custom Webhook (POST)
 app.post(  '/api/ghl/invoice-webhook', ghlInvoiceWebhook);
 
