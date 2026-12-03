@@ -4807,56 +4807,59 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
     }
   }
 
-  /** Pull the GHL invoice id / number out of whatever shape the workflow posts. */
+  /**
+   * Read the webhook fields. Key names are matched without caring about capitals
+   * ("InvoiceNumber" = "invoiceNumber"). Empty values and unfilled GHL merge fields
+   * ("{{payment.invoice.number}}") count as missing.
+   */
   function extractRefs(body = {}) {
     const b = body || {};
-    const sources = [b, b.invoice, b.customData, b.custom_data, b.data, b.data?.invoice, b.payload].filter(x => x && typeof x === 'object');
+    const sources = [b, b.customData, b.custom_data, b.data].filter(x => x && typeof x === 'object');
     const pick = keys => {
-      for (const s of sources) for (const k of keys) {
-        const v = s[k];
-        if (v !== undefined && v !== null && String(v).trim() !== '') return String(v).trim();
+      const wanted = keys.map(k => k.toLowerCase());
+      for (const src of sources) for (const [k, v] of Object.entries(src)) {
+        if (!wanted.includes(k.toLowerCase())) continue;
+        if (v === undefined || v === null || typeof v === 'object') continue;
+        const t = String(v).trim();
+        if (t && !/^\{\{.*\}\}$/.test(t)) return t;
       }
       return '';
     };
     return {
-      id: pick(['invoiceId', 'invoice_id', 'ghlInvoiceId', '_id', 'id']),
-      number: pick(['invoiceNumber', 'invoice_number', 'number']),
+      number: pick(['invoiceNumber', 'invoice_number']),
+      name:   pick(['invoiceName', 'invoice_name']),
+      amount: pick(['amount', 'amountPaid', 'amount_paid']),
     };
   }
 
-  /**
-   * GHL custom webhook: an invoice was paid (or partly paid / voided).
-   * Returns a short result object; throws only when GHL can't be reached (so it can be retried).
-   */
-  async function handleGHLInvoiceWebhook(body) {
-    const refs = extractRefs(body);
-    let inv = null;
-    if (refs.id) inv = await Invoice.findOne({ ghl_invoice_id: refs.id });
-    if (!inv && refs.number) inv = await Invoice.findOne({ provider: 'ghl', $or: [{ ghl_invoice_number: refs.number }, { ghl_invoice_number: formatGhlNumber(refs.number) }, { number: refs.number }] });
-    if (!inv) {
-      console.warn(`⚠️  [GHL] Invoice webhook didn't match any invoice — id="${refs.id}" number="${refs.number}" keys=${Object.keys(body || {}).join(',')}`);
-      return { matched: false };
-    }
-    if (!inv.ghl_invoice_id) return { matched: true, invoice: inv.number, ignored: 'not created in GHL yet' };
+  /** Compare names ignoring capitals and extra spaces. */
+  const sameName = (a, b) => String(a || '').trim().replace(/\s+/g, ' ').toLowerCase() === String(b || '').trim().replace(/\s+/g, ' ').toLowerCase();
 
-    // The truth comes from the GHL API, never from the webhook body
+  /**
+   * Re-read one of our invoices from the GHL API and record any money not recorded yet.
+   * The truth always comes from GHL, never from the webhook body.
+   */
+  async function syncGHLInvoice(inv) {
+    const label = invoiceLabel(inv);
+    if (!inv.ghl_invoice_id) return { invoice: label, ignored: 'not created in GHL yet' };
+
     const ghl = await getGHLInvoice(inv.ghl_invoice_id);
     const ghlStatus = String(ghl?.status || '');
     const ghlPaid = round2(ghl?.amountPaid);
     const ghlDue = round2(ghl?.amountDue);
-    console.log(`📨  [GHL] Webhook for ${inv.number} — GHL status=${ghlStatus} amountPaid=${ghlPaid} amountDue=${ghlDue} (recorded so far ${inv.ghl_amount_recorded || 0})`);
+    console.log(`📨  [GHL] Checking ${label} — GHL status=${ghlStatus} amountPaid=${ghlPaid} amountDue=${ghlDue} (recorded so far ${inv.ghl_amount_recorded || 0})`);
 
     // Voided in GHL (and nothing paid) → cancel ours too
     if (ghlStatus === 'void' && inv.status !== 'paid' && !(inv.ghl_amount_recorded > 0)) {
       await Invoice.updateOne({ _id: inv._id }, { $set: { status: 'cancelled', ghl_status: 'void' } });
-      return { matched: true, invoice: inv.number, status: 'cancelled' };
+      return { invoice: label, status: 'cancelled' };
     }
 
     const already = round2(inv.ghl_amount_recorded);
     const delta = round2(ghlPaid - already);
     if (delta <= 0) {
       await Invoice.updateOne({ _id: inv._id }, { $set: { ghl_status: ghlStatus } });
-      return { matched: true, invoice: inv.number, applied: 0, note: 'nothing new to record' };
+      return { invoice: label, applied: 0, note: 'nothing new to record' };
     }
 
     // Claim this amount so a repeated / parallel webhook can never apply it twice
@@ -4865,7 +4868,7 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
       { $set: { ghl_amount_recorded: ghlPaid } },
       { new: true },
     );
-    if (!claimed) return { matched: true, invoice: inv.number, applied: 0, note: 'already being recorded' };
+    if (!claimed) return { invoice: label, applied: 0, note: 'already being recorded' };
 
     const fullyPaid = ghlStatus === 'paid' || ghlDue <= 0;
     const paidAt = new Date();
@@ -4885,7 +4888,41 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
     Object.assign(inv, set);
 
     await notifyCoachInvoicePaid({ inv, paid: delta, ...result });
-    return { matched: true, invoice: inv.number, applied: delta, status: fullyPaid ? 'paid' : 'partially_paid', balance: result.balance };
+    return { invoice: label, applied: delta, status: fullyPaid ? 'paid' : 'partially_paid', balance: result.balance };
+  }
+
+  /**
+   * GHL workflow webhook ("Payment received" trigger, Source = Invoice).
+   * Strict matching — the payment is recorded only when BOTH:
+   *   1. InvoiceNumber matches our invoice's GHL number (e.g. INV-000048), and
+   *   2. InvoiceName matches that invoice's name (the player's name).
+   * Empty / unfilled / non-matching fields → nothing is updated (the reason is logged).
+   * The amount itself is re-read from the GHL API for that invoice, so a payment can
+   * never be counted twice and a wrong value in the webhook can't change a balance.
+   * Throws only when GHL can't be reached.
+   */
+  async function handleGHLInvoiceWebhook(body) {
+    const refs = extractRefs(body);
+    const skip = reason => {
+      console.warn(`⏭️  [GHL] Webhook not applied — ${reason} (InvoiceNumber="${refs.number}" InvoiceName="${refs.name}" amount="${refs.amount}")`);
+      return { matched: false, applied: 0, reason };
+    };
+
+    if (!refs.number || !refs.name) return skip('invoice number or name is empty');
+
+    const num = formatGhlNumber(refs.number);
+    const inv = await Invoice.findOne({ provider: 'ghl', ghl_invoice_number: { $in: [num, refs.number] } });
+    if (!inv) return skip('no invoice with this number in our database');
+
+    const ourName = inv.invoice_name || inv.player_name;
+    if (!sameName(refs.name, ourName)) return skip(`invoice name doesn't match (ours: "${ourName}")`);
+
+    const r = await syncGHLInvoice(inv);
+    const sent = parseFloat(String(refs.amount).replace(/[^0-9.\-]/g, ''));
+    if (r.applied > 0 && !isNaN(sent) && Math.abs(sent - (inv.paid_amount || 0)) > 0.009) {
+      console.warn(`⚠️  [GHL] ${num}: webhook amount ${sent} differs from GHL's amount paid ${inv.paid_amount} — GHL's figure was used`);
+    }
+    return { matched: true, results: [r], applied: r.applied || 0 };
   }
   return { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook };
 })();
