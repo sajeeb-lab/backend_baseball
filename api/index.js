@@ -4593,13 +4593,31 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
       website: 'https://ambassadorsbaseballus.com/',
       address: { addressLine1: '686 Lear Rd', city: 'Altoona', state: 'Pennsylvania', countryCode: 'US', postalCode: '16601' },
     },
-    termsNotes:
+    // Terms & Notes — the phone / email are the COACH of the player's team (see termsNotesFor)
+    termsNotes: ({ phone, email }) =>
       '<p><strong>Payment Method:</strong> Payments can be made via credit card or direct transfer using the details provided. ' +
-      'If you have any questions, please feel free to contact us at +1 (772) 626-2123 or via email at: ' +
-      '<a href="mailto:saldig714@gmail.com">saldig714@gmail.com</a></p>' +
+      'If you have any questions, please feel free to contact us at ' + phone +
+      (email ? ' or via email at: <a href="mailto:' + email + '">' + email + '</a>' : '') + '</p>' +
       '<p><strong>Thank You:</strong> We greatly appreciate your business and are excited to continue supporting your goals with ' +
       'the Ambassador Group. If you have any questions about the invoice or payment process, don\'t hesitate to reach out.</p>',
   };
+
+  const escHtml = v => String(v || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  /** "+17726262123" / "(772) 626-2123" / "1 772 626 2123" → "+1 (772) 626-2123"; other numbers as typed. */
+  function displayPhone(phone) {
+    const e = toE164(phone);
+    const m = e.match(/^\+1(\d{3})(\d{3})(\d{4})$/);
+    return m ? `+1 (${m[1]}) ${m[2]}-${m[3]}` : String(phone || '').trim();
+  }
+
+  /** Terms & Notes with the coach's phone/email (organisation phone if the coach has none). */
+  function termsNotesFor(coachContact = {}) {
+    const phone = displayPhone(coachContact.phone) || INVOICE_STYLE.business.phoneNo;
+    const email = String(coachContact.email || '').trim();
+    const okEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && !/\.invalid$/i.test(email);   // never show the hidden extra-team login
+    return INVOICE_STYLE.termsNotes({ phone: escHtml(phone), email: okEmail ? escHtml(email) : '' });
+  }
 
   const GHL_INVOICE_HEADERS = () => ({ ...GHL_HEADERS(), Version: process.env.GHL_INVOICE_VERSION || '2021-07-28' });
   /**
@@ -4669,7 +4687,7 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
   }
 
   /** Create a GHL invoice (status draft). Returns the GHL invoice object. */
-  async function createGHLInvoice({ contactId, contactName, email, phone, address, teamName, title, description, playerName, amount, issueDate, dueDate, note }) {
+  async function createGHLInvoice({ contactId, contactName, email, phone, address, coachContact, teamName, title, description, playerName, amount, issueDate, dueDate, note }) {
     const contactDetails = { id: contactId, name: contactName || email, email };
     const e164 = toE164(phone);
     if (e164) contactDetails.phoneNo = e164;   // invalid / missing numbers are left off (GHL rejects non-E.164)
@@ -4695,7 +4713,7 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
     if (due) body.dueDate = due < body.issueDate ? body.issueDate : due;   // GHL rejects a due date before the issue date
     // Terms & Notes: the coach's note (if any) above the standard payment terms
     const safeNote = String(note || '').trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    body.termsNotes = (safeNote ? `<p>${safeNote.replace(/\n/g, '<br>')}</p>` : '') + INVOICE_STYLE.termsNotes;
+    body.termsNotes = (safeNote ? `<p>${safeNote.replace(/\n/g, '<br>')}</p>` : '') + termsNotesFor(coachContact);
     try {
       const { data } = await axios.post(`${GHL_BASE}/invoices/`, body, { headers: GHL_INVOICE_HEADERS() });
       const inv = data?.invoice || data;
@@ -4896,8 +4914,13 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
         } : null;
         const contactId = await upsertGHLBillingContact({ ...c, email: inv.send_to, address });
         const amount = Math.min(round2(inv.amount), round2(pp.balance));   // never bill more than is owed
+        // Contact shown in Terms & Notes = this team's coach (public details first, like the team page)
+        const coachContact = {
+          phone: coach?.phone_public || coach?.phone || '',
+          email: coach?.email_public || (coach ? await resolveNotifyEmail(coach) : ''),
+        };
         const ghl = await createGHLInvoice({
-          contactId, email: inv.send_to, phone: c.phone, address,
+          contactId, email: inv.send_to, phone: c.phone, address, coachContact,
           contactName: `${c.firstName || ''} ${c.lastName || ''}`.trim() || inv.send_to,
           teamName: coach?.team_name || '', title: inv.number, description: inv.description,
           playerName: inv.player_name, amount, issueDate: inv.issue_date, dueDate: inv.due_date, note: inv.note,
