@@ -1383,7 +1383,7 @@ const invoiceSchema = new mongoose.Schema({
   player_payment_id: { type: mongoose.Schema.Types.ObjectId, ref: 'PlayerPayment', required: true },
   player_name:       { type: String, default: '' },
   number:            { type: String, required: true },          // e.g. INV-DW-001
-  description:       { type: String, default: 'Remaining player fee' },
+  description:       { type: String, default: 'Ambassadors Baseball Team Registration Due Payment' },
   amount:            { type: Number, required: true },          // dollars
   issue_date:        { type: String, default: '' },             // "November 18, 2026"
   due_date:          { type: String, default: '' },
@@ -4376,7 +4376,7 @@ const { sendInvoiceEmail, sendInvoiceReceiptEmail } = (() => {
 })();
 
 // ── Invoice helpers ──
-const { billingRecipient, overdueInfo, methodLabel, round2, isMonthly, newLinkCode, publicBaseUrl, payUrlFor, nextNumber, amountError, expireCheckout, normalizeInvoice } = (() => {
+const { DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, methodLabel, round2, isMonthly, newLinkCode, publicBaseUrl, payUrlFor, nextNumber, amountError, expireCheckout, normalizeInvoice } = (() => {
   /**
    * Invoice helpers shared by the invoice routes and the Stripe webhook.
    */
@@ -4460,6 +4460,9 @@ const { billingRecipient, overdueInfo, methodLabel, round2, isMonthly, newLinkCo
     return t ? t.replace(/_/g, ' ') : '';
   }
 
+  /** Default line-item name on invoices (same wording as the invoices made by hand in GHL). */
+  const DEFAULT_INVOICE_ITEM = 'Ambassadors Baseball Team Registration Due Payment';
+
   /** Who the invoice is emailed to: father's email, else mother's. */
   function billingRecipient(player) {
     if (!player) return null;
@@ -4502,7 +4505,7 @@ const { billingRecipient, overdueInfo, methodLabel, round2, isMonthly, newLinkCo
       createdAt:    inv.created_at,
     };
   }
-  return { billingRecipient, overdueInfo, methodLabel, round2, isMonthly, newLinkCode, publicBaseUrl, payUrlFor, nextNumber, amountError, expireCheckout, normalizeInvoice };
+  return { DEFAULT_INVOICE_ITEM, billingRecipient, overdueInfo, methodLabel, round2, isMonthly, newLinkCode, publicBaseUrl, payUrlFor, nextNumber, amountError, expireCheckout, normalizeInvoice };
 })();
 
 // ── Pay-link pages ──
@@ -4581,7 +4584,42 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
     return String(process.env.STRIPE_SECRET_KEY || '').startsWith('sk_live');
   }
 
+  // ── How our GHL invoices look (same layout as the invoices made by hand in GHL) ──
+  // Edit these values to change every invoice the backend creates.
+  const INVOICE_STYLE = {
+    business: {
+      name:    'Ambassadors Baseball',
+      phoneNo: '+1 814-502-9799',
+      website: 'https://ambassadorsbaseballus.com/',
+      address: { addressLine1: '686 Lear Rd', city: 'Altoona', state: 'Pennsylvania', countryCode: 'US', postalCode: '16601' },
+    },
+    termsNotes:
+      '<p><strong>Payment Method:</strong> Payments can be made via credit card or direct transfer using the details provided. ' +
+      'If you have any questions, please feel free to contact us at +1 (772) 626-2123 or via email at: ' +
+      '<a href="mailto:saldig714@gmail.com">saldig714@gmail.com</a></p>' +
+      '<p><strong>Thank You:</strong> We greatly appreciate your business and are excited to continue supporting your goals with ' +
+      'the Ambassador Group. If you have any questions about the invoice or payment process, don\'t hesitate to reach out.</p>',
+  };
+
   const GHL_INVOICE_HEADERS = () => ({ ...GHL_HEADERS(), Version: process.env.GHL_INVOICE_VERSION || '2021-07-28' });
+  /**
+   * GHL only accepts phone numbers in E.164 format (+17247474560).
+   * Registration forms store them as typed, e.g. "(724) 747-4560" → convert, assuming US for 10 digits.
+   * Returns '' when the number can't be converted (it is then left off the invoice).
+   */
+  function toE164(phone) {
+    const raw = String(phone || '').trim();
+    if (!raw) return '';
+    const digits = raw.replace(/\D/g, '');
+    if (raw.startsWith('+')) {
+      if (digits.length === 12 && digits.startsWith('11')) return '+' + digits.slice(1);   // "+1 1 (562) 571-7880" (country code typed twice)
+      return digits.length >= 8 && digits.length <= 15 ? '+' + digits : '';
+    }
+    if (digits.length === 10) return '+1' + digits;                          // US number without country code
+    if (digits.length === 11 && digits.startsWith('1')) return '+' + digits; // 1 + US number
+    return '';
+  }
+
   const ghlErr = err => err.response?.data ? JSON.stringify(err.response.data) : err.message;
   const ymd = d => {
     if (!d) return '';
@@ -4590,12 +4628,39 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
     return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
   };
 
+  /**
+   * Business details shown at the top of the invoice. The logo is GHL_INVOICE_LOGO_URL if set,
+   * otherwise it is copied from the most recent invoice in GHL that has one (cached for an hour).
+   */
+  let _bizCache = null, _bizCacheAt = 0;
+  async function invoiceBusinessDetails() {
+    if (_bizCache && Date.now() - _bizCacheAt < 3600e3) return _bizCache;
+    const biz = { ...INVOICE_STYLE.business, address: { ...INVOICE_STYLE.business.address } };
+    if (process.env.GHL_INVOICE_LOGO_URL) biz.logoUrl = process.env.GHL_INVOICE_LOGO_URL;
+    else {
+      try {
+        const { data } = await axios.get(`${GHL_BASE}/invoices/`, {
+          headers: GHL_INVOICE_HEADERS(),
+          params: { altId: process.env.GHL_LOCATION_ID, altType: 'location', limit: '20', offset: '0' },
+        });
+        const withLogo = (data?.invoices || []).find(i => i?.businessDetails?.logoUrl);
+        if (withLogo) biz.logoUrl = withLogo.businessDetails.logoUrl;
+        else console.warn('⚠️  [GHL] No logo found on recent GHL invoices — set GHL_INVOICE_LOGO_URL to show the logo');
+      } catch (err) { console.warn('⚠️  [GHL] Could not read logo from recent invoices:', ghlErr(err)); }
+    }
+    _bizCache = biz; _bizCacheAt = Date.now();
+    return biz;
+  }
+
   /** Create/find the GHL contact the invoice is billed to (father, else mother). Returns contact id. */
-  async function upsertGHLBillingContact({ firstName, lastName, email, phone }) {
+  async function upsertGHLBillingContact({ firstName, lastName, email, phone, address }) {
     try {
+      const a = address || {};
       const { data } = await axios.post(`${GHL_BASE}/contacts/upsert`, {
         locationId: process.env.GHL_LOCATION_ID,
-        firstName: firstName || '', lastName: lastName || '', email, phone: phone || undefined,
+        firstName: firstName || '', lastName: lastName || '', email, phone: toE164(phone) || undefined,
+        ...(a.addressLine1 ? { address1: a.addressLine1 } : {}), ...(a.city ? { city: a.city } : {}),
+        ...(a.state ? { state: a.state } : {}), ...(a.postalCode ? { postalCode: a.postalCode } : {}),
       }, { headers: GHL_HEADERS() });
       const id = data?.contact?.id || data?.contact?._id || '';
       if (!id) throw new Error('GHL returned no contact id: ' + JSON.stringify(data));
@@ -4604,28 +4669,33 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
   }
 
   /** Create a GHL invoice (status draft). Returns the GHL invoice object. */
-  async function createGHLInvoice({ contactId, contactName, email, phone, teamName, title, description, playerName, amount, issueDate, dueDate, note }) {
+  async function createGHLInvoice({ contactId, contactName, email, phone, address, teamName, title, description, playerName, amount, issueDate, dueDate, note }) {
+    const contactDetails = { id: contactId, name: contactName || email, email };
+    const e164 = toE164(phone);
+    if (e164) contactDetails.phoneNo = e164;   // invalid / missing numbers are left off (GHL rejects non-E.164)
+    if (address && address.addressLine1) contactDetails.address = { countryCode: 'US', ...address };   // "Billed to" block
     const body = {
       altId: process.env.GHL_LOCATION_ID,
       altType: 'location',
-      name: `${title} — ${playerName}`.slice(0, 120),
+      name: `${title} — ${playerName}${teamName ? ` (${teamName})` : ''}`.slice(0, 120),   // internal name in GHL's invoice list
       title: 'INVOICE',
-      businessDetails: { name: teamName || 'Ambassadors Baseball' },
+      businessDetails: await invoiceBusinessDetails(),
       currency: 'USD',
       items: [{
-        name: description || 'Remaining player fee',
-        description: `Player: ${playerName}${teamName ? ` · ${teamName}` : ''}`,
+        name: description || 'Ambassadors Baseball Team Registration Due Payment',
         currency: 'USD', amount: Math.round(Number(amount) * 100) / 100, qty: 1, type: 'one_time',
       }],
       discount: { type: 'fixed', value: 0 },
-      contactDetails: { id: contactId, name: contactName || email, email, phoneNo: phone || '' },
+      contactDetails,
       issueDate: ymd(issueDate) || ymd(new Date()),
       sentTo: { email: [email] },
       liveMode: ghlLiveMode(),
     };
     const due = ymd(dueDate);
     if (due) body.dueDate = due < body.issueDate ? body.issueDate : due;   // GHL rejects a due date before the issue date
-    if (note) body.termsNotes = String(note).replace(/[<>]/g, '');
+    // Terms & Notes: the coach's note (if any) above the standard payment terms
+    const safeNote = String(note || '').trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    body.termsNotes = (safeNote ? `<p>${safeNote.replace(/\n/g, '<br>')}</p>` : '') + INVOICE_STYLE.termsNotes;
     try {
       const { data } = await axios.post(`${GHL_BASE}/invoices/`, body, { headers: GHL_INVOICE_HEADERS() });
       const inv = data?.invoice || data;
@@ -4820,10 +4890,14 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
 
       if (!inv.ghl_invoice_id) {
         const c = contactFor(inv.send_to, player);
-        const contactId = await upsertGHLBillingContact({ ...c, email: inv.send_to });
+        // "Billed to" address = the player's home address from the registration
+        const address = player && player.address ? {
+          addressLine1: player.address, city: player.city || '', state: player.state || '', postalCode: player.zip || '', countryCode: 'US',
+        } : null;
+        const contactId = await upsertGHLBillingContact({ ...c, email: inv.send_to, address });
         const amount = Math.min(round2(inv.amount), round2(pp.balance));   // never bill more than is owed
         const ghl = await createGHLInvoice({
-          contactId, email: inv.send_to, phone: c.phone,
+          contactId, email: inv.send_to, phone: c.phone, address,
           contactName: `${c.firstName || ''} ${c.lastName || ''}`.trim() || inv.send_to,
           teamName: coach?.team_name || '', title: inv.number, description: inv.description,
           playerName: inv.player_name, amount, issueDate: inv.issue_date, dueDate: inv.due_date, note: inv.note,
@@ -4881,7 +4955,7 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
         inv = await Invoice.create({
           coach_id: pp.coach_id, player_payment_id: pp._id, player_name: pp.player_name,
           number: await nextNumber(pp._id, pp.player_name),
-          description: 'Remaining player fee', amount: round2(pp.balance),
+          description: DEFAULT_INVOICE_ITEM, amount: round2(pp.balance),
           issue_date: todayLabel(), due_date: pp.payment_deadline || '',
           send_to: to?.email || '', link_code: newLinkCode(),
           provider: 'ghl', auto_created: true,
@@ -5194,7 +5268,7 @@ const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, 
         player_payment_id: pp._id,
         player_name:       pp.player_name,
         number:            await nextNumber(pp._id, pp.player_name),
-        description:       (description || '').trim() || 'Remaining player fee',
+        description:       (description || '').trim() || DEFAULT_INVOICE_ITEM,
         amount:            round2(amount),
         issue_date:        issueDate || todayLabel(),
         due_date:          dueDate || pp.payment_deadline || '',
@@ -5243,7 +5317,7 @@ const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, 
         if (sendTo && !isEmail(sendTo)) return res.status(400).json({ message: 'That email address doesn’t look right.' });
         inv.send_to = String(sendTo).trim().toLowerCase();
       }
-      if (description !== undefined) inv.description = String(description).trim() || 'Remaining player fee';
+      if (description !== undefined) inv.description = String(description).trim() || DEFAULT_INVOICE_ITEM;
       if (issueDate !== undefined) inv.issue_date = issueDate;
       if (dueDate !== undefined) inv.due_date = dueDate;
       if (note !== undefined) inv.note = String(note).trim();
