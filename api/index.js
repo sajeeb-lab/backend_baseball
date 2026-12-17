@@ -4432,7 +4432,7 @@ const { MONTHLY_INVOICE_ITEM, buildInstalmentPlan, instalmentDueFor, formatGhlNu
 })();
 
 // ── GHL invoice API ──
-const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLInvoice, sendGHLInvoice, getGHLInvoice, voidGHLInvoice } = (() => {
+const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLInvoice, updateGHLInvoice, sendGHLInvoice, getGHLInvoice, voidGHLInvoice } = (() => {
   // ── GHL INVOICES ──────────────────────────────────────────────
   // Remaining-balance invoices are created and emailed by GHL; GHL collects the
   // payment and a GHL workflow ("Invoice → Paid" → Custom Webhook) tells our
@@ -4577,7 +4577,8 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
     };
   }
 
-  async function createGHLInvoice({ contactId, contactName, email, phone, address, coachContact, teamName, invoiceName, description, playerName, amount, issueDate, dueDate, note, schedule }) {
+  /** Request body for creating or updating a GHL invoice. */
+  async function ghlInvoiceBody({ contactId, contactName, email, phone, address, coachContact, teamName, invoiceName, description, playerName, amount, issueDate, dueDate, note, schedule }) {
     const contactDetails = { id: contactId, name: contactName || email, email };
     const e164 = toE164(phone);
     if (e164) contactDetails.phoneNo = e164;   // invalid / missing numbers are left off (GHL rejects non-E.164)
@@ -4609,12 +4610,29 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
     // Terms & Notes: the coach's note (if any) above the standard payment terms
     const safeNote = String(note || '').trim().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     body.termsNotes = (safeNote ? `<p>${safeNote.replace(/\n/g, '<br>')}</p>` : '') + termsNotesFor(coachContact);
+    return body;
+  }
+
+  async function createGHLInvoice(args) {
+    const body = await ghlInvoiceBody(args);
     try {
       const { data } = await axios.post(`${GHL_BASE}/invoices/`, body, { headers: GHL_INVOICE_HEADERS() });
       const inv = data?.invoice || data;
       if (!inv?._id) throw new Error('GHL returned no invoice id: ' + JSON.stringify(data));
       return inv;
     } catch (err) { throw new Error('GHL create invoice: ' + ghlErr(err)); }
+  }
+
+  /**
+   * Change an existing GHL invoice in place (same id, same number, same pay link).
+   * Sends no email by itself. Throws if GHL refuses (e.g. it doesn't allow editing that invoice).
+   */
+  async function updateGHLInvoice(ghlInvoiceId, args) {
+    const body = await ghlInvoiceBody(args);
+    try {
+      const { data } = await axios.put(`${GHL_BASE}/invoices/${ghlInvoiceId}`, body, { headers: GHL_INVOICE_HEADERS() });
+      return data?.invoice || data;
+    } catch (err) { throw new Error('GHL update invoice: ' + ghlErr(err)); }
   }
 
   /** Ask GHL to email the invoice (with its own pay button) to the contact. */
@@ -4647,7 +4665,7 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
       return data;
     } catch (err) { throw new Error('GHL void invoice: ' + ghlErr(err)); }
   }
-  return { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLInvoice, sendGHLInvoice, getGHLInvoice, voidGHLInvoice };
+  return { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLInvoice, updateGHLInvoice, sendGHLInvoice, getGHLInvoice, voidGHLInvoice };
 })();
 
 // ── Apply a confirmed payment to the family account ──
@@ -4752,7 +4770,7 @@ const { applyPaymentToAccount, notifyCoachInvoicePaid, cancelMonthlyPlan } = (()
 })();
 
 // ── GHL invoicing (auto invoice, send, paid webhook) ──
-const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (() => {
+const { deliverViaGHL, updateInGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (() => {
   /**
    * Remaining-balance invoices through GHL
    *
@@ -4786,6 +4804,60 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
   }
 
   /**
+   * Everything GHL needs for this invoice (contact, address, coach details, amount, payment plan).
+   * Upserts the GHL contact for the invoice's email.
+   */
+  async function ghlArgsFor(inv, pp, player, coach) {
+    const c = contactFor(inv.send_to, player);
+    // "Billed to" address = the player's home address from the registration
+    const address = player && player.address ? {
+      addressLine1: player.address, city: player.city || '', state: player.state || '', postalCode: player.zip || '', countryCode: 'US',
+    } : null;
+    const contactId = await upsertGHLBillingContact({ ...c, email: inv.send_to, address });
+    const amount = Math.min(round2(inv.amount), round2(pp.balance));   // never bill more than is owed
+    // A payment plan must add up to the invoice total; if the balance dropped since, re-split it
+    let schedule = (inv.payment_schedule || []).map(it => ({ amount: it.amount, due_date: it.due_date }));
+    if (schedule.length > 1 && Math.abs(schedule.reduce((t, it) => t + it.amount, 0) - amount) > 0.009) {
+      const tf = await TeamFinancials.findOne({ coach_id: inv.coach_id }).lean();
+      schedule = buildInstalmentPlan(amount, tf?.payment_deadline || pp.payment_deadline);
+    }
+    // Contact shown in Terms & Notes = this team's coach (public details first, like the team page)
+    const coachContact = {
+      phone: coach?.phone_public || coach?.phone || '',
+      email: coach?.email_public || (coach ? await resolveNotifyEmail(coach) : ''),
+    };
+    const args = {
+      contactId, email: inv.send_to, phone: c.phone, address, coachContact,
+      contactName: `${c.firstName || ''} ${c.lastName || ''}`.trim() || inv.send_to,
+      teamName: coach?.team_name || '', invoiceName: inv.invoice_name || inv.player_name, description: inv.description,
+      playerName: inv.player_name, amount, issueDate: inv.issue_date, dueDate: inv.due_date, note: inv.note, schedule,
+    };
+    return { args, contactId, amount, schedule };
+  }
+
+  /**
+   * Apply our invoice's current details to its EXISTING GHL invoice (same number, same pay link).
+   * No email is sent. Throws if GHL refuses — the caller decides what to do then.
+   */
+  async function updateInGHL(inv) {
+    if (!inv.ghl_invoice_id) throw new Error('This invoice isn’t in GHL yet.');
+    if (!inv.send_to) throw new Error('No email address on this invoice.');
+    const pp = await PlayerPayment.findById(inv.player_payment_id).lean();
+    if (!pp || round2(pp.balance) <= 0) throw new Error('This player has no remaining balance.');
+    const player = pp.player_id ? await Player.findById(pp.player_id).lean() : null;
+    const coach = await Coach.findById(inv.coach_id).lean();
+    const { args, contactId, amount, schedule } = await ghlArgsFor(inv, pp, player, coach);
+    const ghl = await updateGHLInvoice(inv.ghl_invoice_id, args);
+    inv.ghl_contact_id = contactId;
+    inv.amount = amount;
+    inv.payment_schedule = schedule.length > 1 ? schedule : [];
+    if (schedule.length > 1) inv.due_date = schedule[schedule.length - 1].due_date;
+    if (ghl?.status) inv.ghl_status = ghl.status;
+    console.log(`✏️  [GHL] ${invoiceLabel(inv)} updated in place in GHL (ghl=${inv.ghl_invoice_id}) $${amount}`);
+    return inv;
+  }
+
+  /**
    * Create the GHL invoice the first time, then (re)send it by email from GHL.
    * Saves the outcome on our invoice (status sent, or last_error). Throws on failure.
    */
@@ -4804,30 +4876,8 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
       const coach = await Coach.findById(inv.coach_id).lean();
 
       if (!inv.ghl_invoice_id) {
-        const c = contactFor(inv.send_to, player);
-        // "Billed to" address = the player's home address from the registration
-        const address = player && player.address ? {
-          addressLine1: player.address, city: player.city || '', state: player.state || '', postalCode: player.zip || '', countryCode: 'US',
-        } : null;
-        const contactId = await upsertGHLBillingContact({ ...c, email: inv.send_to, address });
-        let amount = Math.min(round2(inv.amount), round2(pp.balance));   // never bill more than is owed
-        // A payment plan must add up to the invoice total; if the balance dropped since, re-split it
-        let schedule = (inv.payment_schedule || []).map(it => ({ amount: it.amount, due_date: it.due_date }));
-        if (schedule.length > 1 && Math.abs(schedule.reduce((t, it) => t + it.amount, 0) - amount) > 0.009) {
-          const tf = await TeamFinancials.findOne({ coach_id: inv.coach_id }).lean();
-          schedule = buildInstalmentPlan(amount, tf?.payment_deadline || pp.payment_deadline);
-        }
-        // Contact shown in Terms & Notes = this team's coach (public details first, like the team page)
-        const coachContact = {
-          phone: coach?.phone_public || coach?.phone || '',
-          email: coach?.email_public || (coach ? await resolveNotifyEmail(coach) : ''),
-        };
-        const ghl = await createGHLInvoice({
-          contactId, email: inv.send_to, phone: c.phone, address, coachContact,
-          contactName: `${c.firstName || ''} ${c.lastName || ''}`.trim() || inv.send_to,
-          teamName: coach?.team_name || '', invoiceName: inv.invoice_name || inv.player_name, description: inv.description,
-          playerName: inv.player_name, amount, issueDate: inv.issue_date, dueDate: inv.due_date, note: inv.note, schedule,
-        });
+        const { args, contactId, amount, schedule } = await ghlArgsFor(inv, pp, player, coach);
+        const ghl = await createGHLInvoice(args);
         inv.ghl_invoice_id = ghl._id;
         inv.ghl_invoice_number = formatGhlNumber(ghl.invoiceNumber, ghl.invoiceNumberPrefix);
         if (!inv.invoice_name) inv.invoice_name = inv.player_name;
@@ -5033,7 +5083,7 @@ const { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook } = (()
     }
     return { matched: true, results: [r], applied: r.applied || 0 };
   }
-  return { deliverViaGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook };
+  return { deliverViaGHL, updateInGHL, createAutoBalanceInvoice, handleGHLInvoiceWebhook };
 })();
 
 // ── Invoice controllers ──
@@ -5118,10 +5168,12 @@ const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, 
   };
 
   // PUT /api/coach/invoices/:id — edit any unpaid invoice.
-  // Body: { description, amount, issueDate, dueDate, note, sendTo, send }
-  // A GHL invoice can't be changed once created, so editing an invoice that's already in GHL
-  // voids the old GHL invoice (its pay button stops working) and creates + emails a new one
-  // with the changes — that requires send: true ("Save & resend").
+  // Body: { description, amount, issueDate, dueDate, note, sendTo, send, allowReplace }
+  //  • Draft (not in GHL yet): saved here; send:true creates + emails it.
+  //  • Already in GHL: the SAME GHL invoice is updated in place (same number, same pay link);
+  //    send:true then emails it again, send:false updates silently.
+  //    If GHL refuses the update, nothing is saved and 409 { code: 'GHL_UPDATE_REFUSED' } is returned;
+  //    the coach can then retry with allowReplace:true → old GHL invoice voided, a new one created + emailed.
   const updateInvoice = async (req, res) => {
     try {
       const inv = await ownInvoice(req, res); if (!inv) return;
@@ -5130,11 +5182,8 @@ const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, 
         return res.status(400).json({ message: 'Part of this invoice is already paid, so it can’t be edited.' });
       }
       const pp = await PlayerPayment.findById(inv.player_payment_id);
-      const { description, amount, issueDate, dueDate, note, sendTo, send } = req.body;
+      const { description, amount, issueDate, dueDate, note, sendTo, send, allowReplace } = req.body;
       const inGhl = !!inv.ghl_invoice_id;
-      if (inGhl && !send) {
-        return res.status(400).json({ message: 'This invoice was already sent. Use “Save & resend” so the family gets the updated invoice.' });
-      }
 
       // Validate everything before touching GHL
       if (amount !== undefined) {
@@ -5143,47 +5192,66 @@ const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, 
       }
       if (sendTo !== undefined && sendTo && !isEmail(sendTo)) return res.status(400).json({ message: 'That email address doesn’t look right.' });
       const finalSendTo = sendTo !== undefined ? String(sendTo).trim().toLowerCase() : inv.send_to;
-      if (send) {
+      if (send || inGhl) {
         if (!isEmail(finalSendTo)) return res.status(400).json({ message: 'Add an email address to send the invoice to.' });
         if (!pp || round2(pp.balance) <= 0) return res.status(400).json({ message: 'This player has no remaining balance.' });
       }
 
-      // Already in GHL → make sure nothing was paid there, then void it
+      // Never change an invoice the family has started paying in GHL
       if (inGhl) {
         try {
           const ghl = await getGHLInvoice(inv.ghl_invoice_id);
           if (round2(ghl?.amountPaid) > 0) {
             return res.status(400).json({ message: 'The family has already paid part of this invoice in GHL, so it can’t be edited.' });
           }
-          if (inv.ghl_status !== 'void' && String(ghl?.status || '') !== 'void') await voidGHLInvoice(inv.ghl_invoice_id);
         } catch (e) {
-          return res.status(502).json({ message: `Couldn’t replace the invoice in GHL: ${e.message}` });
+          return res.status(502).json({ message: `Couldn’t check the invoice in GHL: ${e.message}` });
         }
-        console.log(`♻️  [GHL] ${invoiceLabel(inv)} voided in GHL (ghl=${inv.ghl_invoice_id}) — re-issuing with edits`);
-        // Forget the old GHL invoice; deliverViaGHL creates a fresh one below
-        inv.ghl_invoice_id = '';
-        inv.ghl_invoice_number = '';
-        inv.ghl_contact_id = '';
-        inv.ghl_status = '';
-        inv.status = 'draft';   // becomes 'sent' again once the new one is emailed
       }
 
-      if (amount !== undefined) inv.amount = round2(amount);
-      if (sendTo !== undefined) inv.send_to = finalSendTo;
-      if (description !== undefined) inv.description = String(description).trim() || DEFAULT_INVOICE_ITEM;
-      if (issueDate !== undefined) inv.issue_date = issueDate;
-      if (dueDate !== undefined) inv.due_date = dueDate;
-      if (note !== undefined) inv.note = String(note).trim();
-      inv.last_error = '';
+      const applyEdits = () => {
+        if (amount !== undefined) inv.amount = round2(amount);
+        if (sendTo !== undefined) inv.send_to = finalSendTo;
+        if (description !== undefined) inv.description = String(description).trim() || DEFAULT_INVOICE_ITEM;
+        if (issueDate !== undefined) inv.issue_date = issueDate;
+        if (dueDate !== undefined) inv.due_date = dueDate;
+        if (note !== undefined) inv.note = String(note).trim();
+        inv.last_error = '';
+      };
+      applyEdits();
+
+      let replaced = false;
+      if (inGhl) {
+        try {
+          await updateInGHL(inv);                // same GHL invoice, same number
+        } catch (e) {
+          console.warn(`⚠️  [GHL] In-place update refused for ${invoiceLabel(inv)}: ${e.message}`);
+          if (!(send && allowReplace)) {
+            // Nothing saved — the coach decides whether to replace the invoice instead
+            return res.status(409).json({ code: 'GHL_UPDATE_REFUSED', message: `GHL didn’t allow this invoice to be changed (${e.message}).` });
+          }
+          // Coach agreed: void the old GHL invoice; deliverViaGHL below creates a new one
+          try {
+            const ghl = await getGHLInvoice(inv.ghl_invoice_id);
+            if (String(ghl?.status || '') !== 'void') await voidGHLInvoice(inv.ghl_invoice_id);
+          } catch (err) {
+            return res.status(502).json({ message: `Couldn’t replace the invoice in GHL: ${err.message}` });
+          }
+          console.log(`♻️  [GHL] ${invoiceLabel(inv)} voided in GHL (ghl=${inv.ghl_invoice_id}) — re-issuing with edits`);
+          inv.ghl_invoice_id = ''; inv.ghl_invoice_number = ''; inv.ghl_contact_id = ''; inv.ghl_status = '';
+          inv.status = 'draft';   // becomes 'sent' again once the new one is emailed
+          replaced = true;
+        }
+      }
       await inv.save();
 
-      if (!send) return res.json({ invoice: normalizeInvoice(inv), emailed: false });
+      if (!send) return res.json({ invoice: normalizeInvoice(inv), emailed: false, updatedInGhl: inGhl });
       try {
-        await deliverViaGHL(inv);
-        res.json({ invoice: normalizeInvoice(inv), emailed: true });
+        await deliverViaGHL(inv);   // already in GHL → just emails it again
+        res.json({ invoice: normalizeInvoice(inv), emailed: true, updatedInGhl: inGhl && !replaced, replaced });
       } catch (e) {
-        // Edits are saved; the invoice stays a draft with last_error so the coach can press Send
-        res.json({ invoice: normalizeInvoice(inv), emailed: false, error: e.message });
+        // Edits are saved; last_error is on the invoice so the coach can press Resend
+        res.json({ invoice: normalizeInvoice(inv), emailed: false, error: e.message, replaced });
       }
     } catch (err) {
       console.error('update invoice error:', err);
