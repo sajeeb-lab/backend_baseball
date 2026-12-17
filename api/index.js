@@ -4520,11 +4520,15 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
    * Business details shown at the top of the invoice. The logo is GHL_INVOICE_LOGO_URL if set,
    * otherwise it is copied from the most recent invoice in GHL that has one (cached for an hour).
    */
+  // Logo on every invoice the backend creates (GHL_INVOICE_LOGO_URL overrides it).
+  // Tip: a PNG works in every email app; some (e.g. Outlook for Windows) don't show WebP.
+  const INVOICE_LOGO_URL = 'https://files.leadconnectorhq.com/file/6a66eb2ecf9f8312dc2e0a09/image-6909.webp';
   let _bizCache = null, _bizCacheAt = 0;
   async function invoiceBusinessDetails() {
     if (_bizCache && Date.now() - _bizCacheAt < 3600e3) return _bizCache;
     const biz = { ...INVOICE_STYLE.business, address: { ...INVOICE_STYLE.business.address } };
-    if (process.env.GHL_INVOICE_LOGO_URL) biz.logoUrl = process.env.GHL_INVOICE_LOGO_URL;
+    const logo = process.env.GHL_INVOICE_LOGO_URL || INVOICE_LOGO_URL;
+    if (logo) biz.logoUrl = logo;
     else {
       try {
         const { data } = await axios.get(`${GHL_BASE}/invoices/`, {
@@ -5113,29 +5117,74 @@ const { listInvoices, createInvoice, updateInvoice, sendInvoice, cancelInvoice, 
     }
   };
 
-  // PUT /api/coach/invoices/:id — edit a draft (once sent through GHL it can't be changed)
+  // PUT /api/coach/invoices/:id — edit any unpaid invoice.
+  // Body: { description, amount, issueDate, dueDate, note, sendTo, send }
+  // A GHL invoice can't be changed once created, so editing an invoice that's already in GHL
+  // voids the old GHL invoice (its pay button stops working) and creates + emails a new one
+  // with the changes — that requires send: true ("Save & resend").
   const updateInvoice = async (req, res) => {
     try {
       const inv = await ownInvoice(req, res); if (!inv) return;
       if (inv.status === 'paid' || inv.status === 'cancelled') return res.status(400).json({ message: `A ${inv.status} invoice can’t be edited.` });
-      if (inv.ghl_invoice_id) return res.status(400).json({ message: 'This invoice was already sent through GHL. Cancel it and create a new one to change it.' });
+      if (round2(inv.ghl_amount_recorded) > 0 || round2(inv.paid_amount) > 0) {
+        return res.status(400).json({ message: 'Part of this invoice is already paid, so it can’t be edited.' });
+      }
       const pp = await PlayerPayment.findById(inv.player_payment_id);
-      const { description, amount, issueDate, dueDate, note, sendTo } = req.body;
+      const { description, amount, issueDate, dueDate, note, sendTo, send } = req.body;
+      const inGhl = !!inv.ghl_invoice_id;
+      if (inGhl && !send) {
+        return res.status(400).json({ message: 'This invoice was already sent. Use “Save & resend” so the family gets the updated invoice.' });
+      }
+
+      // Validate everything before touching GHL
       if (amount !== undefined) {
         const err = amountError(amount, pp);
         if (err) return res.status(400).json({ message: err });
-        inv.amount = round2(amount);
       }
-      if (sendTo !== undefined) {
-        if (sendTo && !isEmail(sendTo)) return res.status(400).json({ message: 'That email address doesn’t look right.' });
-        inv.send_to = String(sendTo).trim().toLowerCase();
+      if (sendTo !== undefined && sendTo && !isEmail(sendTo)) return res.status(400).json({ message: 'That email address doesn’t look right.' });
+      const finalSendTo = sendTo !== undefined ? String(sendTo).trim().toLowerCase() : inv.send_to;
+      if (send) {
+        if (!isEmail(finalSendTo)) return res.status(400).json({ message: 'Add an email address to send the invoice to.' });
+        if (!pp || round2(pp.balance) <= 0) return res.status(400).json({ message: 'This player has no remaining balance.' });
       }
+
+      // Already in GHL → make sure nothing was paid there, then void it
+      if (inGhl) {
+        try {
+          const ghl = await getGHLInvoice(inv.ghl_invoice_id);
+          if (round2(ghl?.amountPaid) > 0) {
+            return res.status(400).json({ message: 'The family has already paid part of this invoice in GHL, so it can’t be edited.' });
+          }
+          if (inv.ghl_status !== 'void' && String(ghl?.status || '') !== 'void') await voidGHLInvoice(inv.ghl_invoice_id);
+        } catch (e) {
+          return res.status(502).json({ message: `Couldn’t replace the invoice in GHL: ${e.message}` });
+        }
+        console.log(`♻️  [GHL] ${invoiceLabel(inv)} voided in GHL (ghl=${inv.ghl_invoice_id}) — re-issuing with edits`);
+        // Forget the old GHL invoice; deliverViaGHL creates a fresh one below
+        inv.ghl_invoice_id = '';
+        inv.ghl_invoice_number = '';
+        inv.ghl_contact_id = '';
+        inv.ghl_status = '';
+        inv.status = 'draft';   // becomes 'sent' again once the new one is emailed
+      }
+
+      if (amount !== undefined) inv.amount = round2(amount);
+      if (sendTo !== undefined) inv.send_to = finalSendTo;
       if (description !== undefined) inv.description = String(description).trim() || DEFAULT_INVOICE_ITEM;
       if (issueDate !== undefined) inv.issue_date = issueDate;
       if (dueDate !== undefined) inv.due_date = dueDate;
       if (note !== undefined) inv.note = String(note).trim();
+      inv.last_error = '';
       await inv.save();
-      res.json({ invoice: normalizeInvoice(inv) });
+
+      if (!send) return res.json({ invoice: normalizeInvoice(inv), emailed: false });
+      try {
+        await deliverViaGHL(inv);
+        res.json({ invoice: normalizeInvoice(inv), emailed: true });
+      } catch (e) {
+        // Edits are saved; the invoice stays a draft with last_error so the coach can press Send
+        res.json({ invoice: normalizeInvoice(inv), emailed: false, error: e.message });
+      }
     } catch (err) {
       console.error('update invoice error:', err);
       res.status(500).json({ message: err.message || 'Failed to update invoice' });
