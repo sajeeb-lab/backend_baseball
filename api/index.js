@@ -4628,7 +4628,12 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
    * Sends no email by itself. Throws if GHL refuses (e.g. it doesn't allow editing that invoice).
    */
   async function updateGHLInvoice(ghlInvoiceId, args) {
-    const body = await ghlInvoiceBody(args);
+    // The update endpoint's body differs from create: "invoiceItems" instead of "items", no "sentTo",
+    // contactDetails needs a phone number (otherwise only contactId is sent), dueDate is required.
+    const { items, sentTo, ...rest } = await ghlInvoiceBody(args);
+    const body = { ...rest, invoiceItems: items, contactId: args.contactId };
+    if (!body.dueDate) body.dueDate = body.issueDate;
+    if (!body.contactDetails?.phoneNo) delete body.contactDetails;
     try {
       const { data } = await axios.put(`${GHL_BASE}/invoices/${ghlInvoiceId}`, body, { headers: GHL_INVOICE_HEADERS() });
       return data?.invoice || data;
