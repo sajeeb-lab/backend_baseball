@@ -4522,7 +4522,7 @@ const { ghlInvoicingConfigured, ghlLiveMode, upsertGHLBillingContact, createGHLI
    */
   // Logo on every invoice the backend creates (GHL_INVOICE_LOGO_URL overrides it).
   // Tip: a PNG works in every email app; some (e.g. Outlook for Windows) don't show WebP.
-  const INVOICE_LOGO_URL = 'https://files.leadconnectorhq.com/file/6a66eb2ecf9f8312dc2e0a09/image-6909.webp';
+  const INVOICE_LOGO_URL = 'https://files.leadconnectorhq.com/file/6b23951bfd32cd4cdb16767b/invoice-logo-white.png';
   let _bizCache = null, _bizCacheAt = 0;
   async function invoiceBusinessDetails() {
     if (_bizCache && Date.now() - _bizCacheAt < 3600e3) return _bizCache;
